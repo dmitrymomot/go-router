@@ -376,7 +376,8 @@ func TestEveryErrorHandlerLogsAClientThatWentAwayAtDebug(t *testing.T) {
 	}{
 		{"a real server fault", false, errors.New("write: broken pipe"), slog.LevelError},
 		{"the client cancelled", true, errors.New("write: broken pipe"), slog.LevelDebug},
-		{"the error is the cancellation", false, context.Canceled, slog.LevelDebug},
+		{"the error is the cancellation of a live client", false, context.Canceled, slog.LevelError},
+		{"the error is the cancellation of a gone client", true, context.Canceled, slog.LevelDebug},
 	}
 	for _, custom := range []bool{false, true} {
 		for _, tc := range tests {
@@ -410,8 +411,8 @@ func TestEveryErrorHandlerLogsAClientThatWentAwayAtDebug(t *testing.T) {
 				if rec.levels[0] != tc.want {
 					t.Errorf("level = %v, want %v", rec.levels[0], tc.want)
 				}
-				if custom && errors.Is(tc.err, context.Canceled) && calls != 0 {
-					t.Errorf("the error handler ran %d times for a canceled error, want 0", calls)
+				if custom && tc.cancel && calls != 0 {
+					t.Errorf("the error handler ran %d times for a client that went away, want 0", calls)
 				}
 			})
 		}
@@ -491,8 +492,17 @@ func TestHandleErrorOutsideARouter(t *testing.T) {
 	rec = httptest.NewRecorder()
 	b = NewBase(rec, httptest.NewRequest(http.MethodGet, "/", nil))
 	HandleError(b, context.Canceled)
+	if rec.Code != http.StatusInternalServerError {
+		t.Errorf("a canceled error of a live request wrote %d, want 500", rec.Code)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	rec = httptest.NewRecorder()
+	b = NewBase(rec, httptest.NewRequestWithContext(ctx, http.MethodGet, "/", nil))
+	HandleError(b, context.Canceled)
 	if b.Response().Committed || rec.Body.Len() != 0 {
-		t.Errorf("a canceled error wrote %d %q, want nothing", rec.Code, rec.Body.String())
+		t.Errorf("a canceled error of a gone client wrote %d %q, want nothing", rec.Code, rec.Body.String())
 	}
 }
 

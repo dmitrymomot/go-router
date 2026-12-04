@@ -113,7 +113,7 @@ func TestClientGone(t *testing.T) {
 		want bool
 	}{
 		{"a live request with a plain error", live, errors.New("boom"), false},
-		{"a live request with context.Canceled", live, fmt.Errorf("load: %w", context.Canceled), true},
+		{"a live request with context.Canceled", live, fmt.Errorf("load: %w", context.Canceled), false},
 		{"a canceled request", gone, errors.New("load: context canceled"), true},
 		{"a canceled request with no error", gone, nil, true},
 		{"a server deadline", newRequestWithContext(timedOut), context.DeadlineExceeded, false},
@@ -129,3 +129,62 @@ func newRequestWithContext(ctx context.Context) *http.Request {
 	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, "/", nil)
 	return req
 }
+
+// An error that is context.Canceled while the client still waits comes from a
+// context the server canceled: an errgroup sibling, a pool that closed, a job
+// context. The client gets a 500, not an empty 200, and the log says ERROR.
+func TestACanceledErrorOfALiveClientIsA500(t *testing.T) {
+	tests := []struct {
+		err  error
+		name string
+		want int
+	}{
+		{name: "bare", err: context.Canceled, want: http.StatusInternalServerError},
+		{name: "wrapped", err: fmt.Errorf("query: %w", context.Canceled), want: http.StatusInternalServerError},
+		{name: "joined", err: errors.Join(errors.New("sibling"), context.Canceled), want: http.StatusInternalServerError},
+		{name: "an HTTPError keeps its status", err: ErrServiceUnavailable.WithError(context.Canceled), want: http.StatusServiceUnavailable},
+		{name: "a StatusCoder keeps its status", err: statusCoderErr{status: http.StatusConflict, err: context.Canceled}, want: http.StatusConflict},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			sink := captureLogs(t)
+			calls := 0
+			r := newTestRouter()
+			r.ErrorHandler(func(c *tctx, err error) error {
+				calls++
+				return c.String(StatusOf(err), "failed")
+			})
+			r.GET("/", func(*tctx) error { return tc.err })
+			rec := do(r, http.MethodGet, "/")
+
+			if calls != 1 {
+				t.Errorf("the error handler ran %d times, want 1", calls)
+			}
+			if rec.Code != tc.want {
+				t.Errorf("status = %d, want %d", rec.Code, tc.want)
+			}
+			if len(sink.records) != 1 {
+				t.Fatalf("logged %d records, want 1", len(sink.records))
+			}
+			if status, _ := intAttr(sink.records[0], "status"); status != int64(tc.want) {
+				t.Errorf("logged status = %d, want %d", status, tc.want)
+			}
+			wantLevel := slog.LevelError
+			if tc.want < 500 {
+				wantLevel = slog.LevelWarn
+			}
+			if got := sink.records[0].Level; got != wantLevel {
+				t.Errorf("level = %v, want %v", got, wantLevel)
+			}
+		})
+	}
+}
+
+type statusCoderErr struct {
+	err    error
+	status int
+}
+
+func (e statusCoderErr) Error() string   { return e.err.Error() }
+func (e statusCoderErr) Unwrap() error   { return e.err }
+func (e statusCoderErr) StatusCode() int { return e.status }

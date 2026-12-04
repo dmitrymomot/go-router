@@ -4,6 +4,14 @@ All notable changes to this module are recorded here. The format follows [Keep a
 
 ## [Unreleased]
 
+### Fixed
+
+- **An error that is `context.Canceled` on a live request is a 500, not an empty 200.** Since v0.10, the router took any error that wraps `context.Canceled` for a client that went away and skipped the error handler, so a handler that failed on a context the server canceled (an errgroup sibling, a `singleflight` caller, a pool that closed at shutdown, a query on a job context) answered `200` with no body and logged at debug as 499. Only the context of the request now says the client left. On a live request such an error reaches the error handler as `ErrInternalServerError` wrapping it, and is logged at error. An `HTTPError` or a `StatusCoder` in the error keeps its status. `Render`, `RenderStream` and `sse.Writer.SendComponent` make a canceled failure of a live request a 500 too.
+
+### Changed
+
+- **`router.ClientGone(r, err)` reads only the context of `r`**; `err` is kept for compatibility and ignored. `middleware.Logger` therefore logs a canceled error of a live client at `ServerErrorLevel` with its real status, not at `CanceledLevel` as 499. `StatusOf` still reports 499 for a bare `context.Canceled`.
+
 ## [0.11.0] - 2026-11-24
 
 ### Added

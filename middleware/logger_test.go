@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -380,5 +381,25 @@ func TestLoggerKeepsTheStatusOfAFinishedAnswer(t *testing.T) {
 	get(r, "/done")
 	if !strings.Contains(buf.String(), "level=INFO") || !strings.Contains(buf.String(), "status=200") {
 		t.Errorf("record = %q, want level=INFO status=200", buf.String())
+	}
+}
+
+// An error that is context.Canceled while the client is still there is a
+// server fault: the client gets a 500 and the log says so.
+func TestLoggerLogsACanceledErrorOfALiveClientAsA500(t *testing.T) {
+	r, buf := loggerRouter(middleware.LoggerConfig[*appContext]{})
+	r.Logger(slog.New(slog.DiscardHandler))
+	r.GET("/sibling", func(*appContext) error {
+		return fmt.Errorf("errgroup sibling: %w", context.Canceled)
+	})
+
+	rec := get(r, "/sibling")
+	if rec.Code != http.StatusInternalServerError {
+		t.Errorf("status = %d, want 500", rec.Code)
+	}
+	for _, want := range []string{"level=ERROR", "status=500"} {
+		if !strings.Contains(buf.String(), want) {
+			t.Errorf("record = %q, want %s", buf.String(), want)
+		}
 	}
 }
