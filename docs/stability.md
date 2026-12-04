@@ -17,7 +17,7 @@ Behavior changes count as breaking when they change what a client receives for t
 ## Until v1
 
 - Each release keeps listing breaks under **Changed** with **Breaking:** and the migration.
-- A behavior change that cannot be avoided comes with a switch to the old behavior for one minor release where it is cheap, as `TimeoutConfig.ContextOnly` does.
+- A behavior change that cannot be avoided comes with a switch to the old behavior for one minor release where it is cheap, or comes as an opt-in, as `TimeoutConfig.CutIO` does.
 - Marking a package experimental: one line at the top of its package doc, `// Experimental: this package may change in a minor release; see docs/stability.md.`
 
 ## Open questions
