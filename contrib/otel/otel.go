@@ -192,12 +192,17 @@ func protocolVersion(req *http.Request) string {
 }
 
 // statusOf reports what went out: the written status, or the status the
-// router will answer for err.
+// router will answer for err. StatusOf says 499 for a canceled error, which
+// holds only when the client left; on a live request the router answers 500.
 func statusOf(c router.Context, err error) int {
 	if w := c.Response(); w.Committed {
 		return w.Status
 	}
-	return router.StatusOf(err)
+	status := router.StatusOf(err)
+	if status == 499 && c.Request().Context().Err() == nil {
+		return http.StatusInternalServerError
+	}
+	return status
 }
 
 // method keeps the attribute bounded, as the semantic conventions ask.

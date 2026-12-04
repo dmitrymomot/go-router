@@ -13,6 +13,12 @@
 // Each operation is one Lua script, so it is atomic across instances, and the
 // time of a token bucket is the time of the Redis server, so the clocks of the
 // instances do not matter.
+//
+// The calls run on a context that ignores the cancellation of the request, so
+// a client that leaves does not abandon an update half done; bound them with
+// the timeouts of the Redis client instead. By default an error of Redis
+// fails the request with a 500. FailOpen lets the request through instead,
+// for a limit that is a courtesy rather than a guard.
 package redisstore
 
 import (
@@ -39,21 +45,27 @@ type Client interface {
 
 // RateLimitConfig configures [NewRateLimit]. Rate is the tokens per second
 // that refill a bucket, and it is required. Burst is how many a bucket holds,
-// one when zero. Prefix starts every key, "ratelimit:" when empty.
+// one when zero. Prefix starts every key, "ratelimit:" when empty. FailOpen
+// allows a request when Redis fails, and OnError, when set, hears of each such
+// failure, so it can be logged.
 type RateLimitConfig struct {
-	Prefix string
-	Rate   float64
-	Burst  int
+	OnError  func(error)
+	Prefix   string
+	Rate     float64
+	Burst    int
+	FailOpen bool
 }
 
 // RateLimit is a token bucket in Redis. It is a
 // [middleware.RateLimitQuotaStore], so RateLimit can charge a cost and send
 // the RateLimit headers.
 type RateLimit struct {
-	rdb    Client
-	prefix string
-	rate   float64
-	burst  float64
+	rdb      Client
+	onError  func(error)
+	prefix   string
+	rate     float64
+	burst    float64
+	failOpen bool
 }
 
 // NewRateLimit builds a [RateLimit] over rdb.
@@ -71,10 +83,12 @@ func NewRateLimit(rdb Client, cfg RateLimitConfig) *RateLimit {
 		panic("redisstore: NewRateLimit needs a Burst of zero or more")
 	}
 	return &RateLimit{
-		rdb:    rdb,
-		prefix: cmp.Or(cfg.Prefix, "ratelimit:"),
-		rate:   cfg.Rate,
-		burst:  float64(cmp.Or(cfg.Burst, 1)),
+		rdb:      rdb,
+		prefix:   cmp.Or(cfg.Prefix, "ratelimit:"),
+		rate:     cfg.Rate,
+		burst:    float64(cmp.Or(cfg.Burst, 1)),
+		failOpen: cfg.FailOpen,
+		onError:  cfg.OnError,
 	}
 }
 
@@ -113,6 +127,19 @@ func (s *RateLimit) Allow(c router.Context, id string) (bool, time.Duration, err
 
 // AllowN spends cost tokens, at least one.
 func (s *RateLimit) AllowN(c router.Context, id string, cost int) (middleware.RateLimitQuota, error) {
+	q, err := s.allowN(c, id, cost)
+	if err != nil {
+		if s.onError != nil {
+			s.onError(err)
+		}
+		if s.failOpen {
+			return middleware.RateLimitQuota{Allowed: true, Limit: int(s.burst), Remaining: int(s.burst), Window: s.dur(s.burst)}, nil
+		}
+	}
+	return q, err
+}
+
+func (s *RateLimit) allowN(c router.Context, id string, cost int) (middleware.RateLimitQuota, error) {
 	need := float64(max(cost, 1))
 	res, err := tokenBucket.Run(context.WithoutCancel(c), s.rdb, []string{s.prefix + id},
 		s.rate, s.burst, need).Slice()
@@ -152,35 +179,54 @@ func (s *RateLimit) dur(tokens float64) time.Duration {
 	return time.Duration(math.Ceil(tokens / s.rate * float64(time.Second)))
 }
 
-// IdempotencyConfig configures [NewIdempotency]. MaxAge is how long a key
-// lives from its claim, [middleware.DefaultIdempotencyMaxAge] when zero.
-// Prefix starts every key, "idempotency:" when empty.
+// IdempotencyConfig configures [NewIdempotency]. MaxAge is how long a stored
+// answer lives, [middleware.DefaultIdempotencyMaxAge] when zero. LockTTL is how
+// long a claim holds its key before the answer is stored, [DefaultLockTTL]
+// when zero: a process that dies mid-request leaves the key held that long,
+// and a request that runs longer can run twice, so set it above the timeout
+// of the handler. Prefix starts every key, "idempotency:" when empty.
+//
+// FailOpen runs the request without the guard when Redis fails, rather than
+// failing it, and OnError, when set, hears of each such failure.
 type IdempotencyConfig struct {
-	Prefix string
-	MaxAge time.Duration
+	OnError  func(error)
+	Prefix   string
+	MaxAge   time.Duration
+	LockTTL  time.Duration
+	FailOpen bool
 }
+
+// DefaultLockTTL is how long a claim holds its key by default: well above
+// the 30s of middleware.DefaultTimeout.
+const DefaultLockTTL = 2 * time.Minute
 
 // Idempotency is a [middleware.IdempotencyStore] in Redis.
 type Idempotency struct {
-	rdb    Client
-	prefix string
-	maxAge time.Duration
+	rdb      Client
+	onError  func(error)
+	prefix   string
+	maxAge   time.Duration
+	lockTTL  time.Duration
+	failOpen bool
 }
 
 // NewIdempotency builds an [Idempotency] over rdb.
 //
-// NewIdempotency panics on a nil client and a negative MaxAge.
+// NewIdempotency panics on a nil client and a negative MaxAge or LockTTL.
 func NewIdempotency(rdb Client, cfg IdempotencyConfig) *Idempotency {
 	if rdb == nil {
 		panic("redisstore: NewIdempotency needs a client")
 	}
-	if cfg.MaxAge < 0 {
-		panic("redisstore: NewIdempotency needs a MaxAge of zero or more")
+	if cfg.MaxAge < 0 || cfg.LockTTL < 0 {
+		panic("redisstore: NewIdempotency needs a MaxAge and a LockTTL of zero or more")
 	}
 	return &Idempotency{
-		rdb:    rdb,
-		prefix: cmp.Or(cfg.Prefix, "idempotency:"),
-		maxAge: cmp.Or(cfg.MaxAge, middleware.DefaultIdempotencyMaxAge),
+		rdb:      rdb,
+		prefix:   cmp.Or(cfg.Prefix, "idempotency:"),
+		maxAge:   cmp.Or(cfg.MaxAge, middleware.DefaultIdempotencyMaxAge),
+		lockTTL:  cmp.Or(cfg.LockTTL, DefaultLockTTL),
+		failOpen: cfg.FailOpen,
+		onError:  cfg.OnError,
 	}
 }
 
@@ -198,6 +244,7 @@ return nil
 	completeScript = redis.NewScript(`
 if redis.call('EXISTS', KEYS[1]) == 1 and redis.call('HEXISTS', KEYS[1], 'answer') == 0 then
   redis.call('HSET', KEYS[1], 'answer', ARGV[1])
+  redis.call('PEXPIRE', KEYS[1], ARGV[2])
   return 1
 end
 return 0
@@ -213,8 +260,24 @@ return 0
 // Claim takes key for a request with the fingerprint fp, or reports the entry
 // that holds it.
 func (s *Idempotency) Claim(c router.Context, key string, fp []byte) (middleware.IdempotencyEntry, bool, error) {
+	entry, claimed, err := s.claim(c, key, fp)
+	if err != nil && s.fail(err) {
+		return middleware.IdempotencyEntry{}, true, nil
+	}
+	return entry, claimed, err
+}
+
+// fail reports err to OnError, and whether to go on without the guard.
+func (s *Idempotency) fail(err error) bool {
+	if s.onError != nil {
+		s.onError(err)
+	}
+	return s.failOpen
+}
+
+func (s *Idempotency) claim(c router.Context, key string, fp []byte) (middleware.IdempotencyEntry, bool, error) {
 	res, err := claimScript.Run(context.WithoutCancel(c), s.rdb, []string{s.prefix + key},
-		fp, s.maxAge.Milliseconds()).Slice()
+		fp, s.lockTTL.Milliseconds()).Slice()
 	if errors.Is(err, redis.Nil) {
 		return middleware.IdempotencyEntry{}, true, nil
 	}
@@ -243,8 +306,12 @@ func (s *Idempotency) Complete(c router.Context, key string, rec router.Recorded
 	if err != nil {
 		return fmt.Errorf("redisstore: encode the answer of %q: %w", key, err)
 	}
-	if err := completeScript.Run(context.WithoutCancel(c), s.rdb, []string{s.prefix + key}, body).Err(); err != nil {
-		return fmt.Errorf("redisstore: complete: %w", err)
+	if err := completeScript.Run(context.WithoutCancel(c), s.rdb, []string{s.prefix + key},
+		body, s.maxAge.Milliseconds()).Err(); err != nil {
+		if err = fmt.Errorf("redisstore: complete: %w", err); s.fail(err) {
+			return nil
+		}
+		return err
 	}
 	return nil
 }
@@ -252,7 +319,10 @@ func (s *Idempotency) Complete(c router.Context, key string, rec router.Recorded
 // Release deletes a running key, so a repeat runs again.
 func (s *Idempotency) Release(c router.Context, key string) error {
 	if err := releaseScript.Run(context.WithoutCancel(c), s.rdb, []string{s.prefix + key}).Err(); err != nil {
-		return fmt.Errorf("redisstore: release: %w", err)
+		if err = fmt.Errorf("redisstore: release: %w", err); s.fail(err) {
+			return nil
+		}
+		return err
 	}
 	return nil
 }

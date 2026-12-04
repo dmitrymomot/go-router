@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -58,6 +59,7 @@ func TestMiddleware(t *testing.T) {
 		return c.String(http.StatusOK, "ok")
 	})
 	r.GET("/fail", func(*appContext) error { return errors.New("boom") })
+	r.GET("/canceled", func(*appContext) error { return fmt.Errorf("job: %w", context.Canceled) })
 	r.GET("/health", func(c *appContext) error { return c.NoContent(http.StatusNoContent) })
 
 	req := httptest.NewRequest(http.MethodGet, "/users/7", nil)
@@ -66,10 +68,15 @@ func TestMiddleware(t *testing.T) {
 	r.ServeHTTP(httptest.NewRecorder(), req)
 	r.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/fail", nil))
 	r.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/health", nil))
+	r.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/canceled", nil))
 
 	spans := rec.Ended()
-	if len(spans) != 2 {
-		t.Fatalf("spans = %d, want 2 (health skipped)", len(spans))
+	if len(spans) != 3 {
+		t.Fatalf("spans = %d, want 3 (health skipped)", len(spans))
+	}
+	// A canceled error of a live request is answered 500, not 499.
+	if v, _ := attr(spans[2].Attributes(), "http.response.status_code"); v.AsInt64() != 500 {
+		t.Errorf("canceled status = %d, want 500", v.AsInt64())
 	}
 	s := spans[0]
 	if s.Name() != "GET /users/{id}" || s.SpanKind() != trace.SpanKindServer {

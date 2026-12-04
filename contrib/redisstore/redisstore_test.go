@@ -211,6 +211,7 @@ func TestPanics(t *testing.T) {
 		"negative burst":   func() { redisstore.NewRateLimit(rdb, redisstore.RateLimitConfig{Rate: 1, Burst: -1}) },
 		"idem nil client":  func() { redisstore.NewIdempotency(nil, redisstore.IdempotencyConfig{}) },
 		"negative max age": func() { redisstore.NewIdempotency(rdb, redisstore.IdempotencyConfig{MaxAge: -1}) },
+		"negative lock":    func() { redisstore.NewIdempotency(rdb, redisstore.IdempotencyConfig{LockTTL: -1}) },
 	} {
 		func() {
 			defer func() {
@@ -220,5 +221,53 @@ func TestPanics(t *testing.T) {
 			}()
 			f()
 		}()
+	}
+}
+
+func TestIdempotencyLockTTLThenMaxAge(t *testing.T) {
+	mr, rdb := newRedis(t)
+	store := redisstore.NewIdempotency(rdb, redisstore.IdempotencyConfig{LockTTL: 10 * time.Second, MaxAge: time.Hour})
+	b := router.NewBase(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/", nil))
+	if _, claimed, err := store.Claim(b, "k", []byte("fp")); err != nil || !claimed {
+		t.Fatalf("Claim = %v %v", claimed, err)
+	}
+	if ttl := mr.TTL("idempotency:k"); ttl != 10*time.Second {
+		t.Errorf("claim TTL = %v, want the lock TTL", ttl)
+	}
+	// A process that dies mid-request frees the key after the lock TTL.
+	mr.FastForward(11 * time.Second)
+	if _, claimed, _ := store.Claim(b, "k", []byte("fp")); !claimed {
+		t.Error("the key is still held after the lock TTL")
+	}
+	if err := store.Complete(b, "k", router.Recorded{Status: 201}); err != nil {
+		t.Fatal(err)
+	}
+	if ttl := mr.TTL("idempotency:k"); ttl != time.Hour {
+		t.Errorf("answer TTL = %v, want MaxAge", ttl)
+	}
+}
+
+func TestFailOpen(t *testing.T) {
+	mr, rdb := newRedis(t)
+	var errs atomic.Int32
+	onError := func(error) { errs.Add(1) }
+	rl := redisstore.NewRateLimit(rdb, redisstore.RateLimitConfig{Rate: 1, FailOpen: true, OnError: onError})
+	idem := redisstore.NewIdempotency(rdb, redisstore.IdempotencyConfig{FailOpen: true, OnError: onError})
+	mr.Close()
+	b := router.NewBase(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/", nil))
+	if ok, _, err := rl.Allow(b, "a"); !ok || err != nil {
+		t.Errorf("Allow = %v %v, want allowed", ok, err)
+	}
+	if _, claimed, err := idem.Claim(b, "k", nil); !claimed || err != nil {
+		t.Errorf("Claim = %v %v, want claimed", claimed, err)
+	}
+	if err := idem.Complete(b, "k", router.Recorded{}); err != nil {
+		t.Errorf("Complete = %v", err)
+	}
+	if err := idem.Release(b, "k"); err != nil {
+		t.Errorf("Release = %v", err)
+	}
+	if errs.Load() != 4 {
+		t.Errorf("OnError ran %d times, want 4", errs.Load())
 	}
 }
