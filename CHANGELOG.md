@@ -23,6 +23,7 @@ All notable changes to this module are recorded here. The format follows [Keep a
 - **`router.AssumeHTTPS(ctx)` and `middleware.AssumeHTTPS`** make `SchemeOf` report https whatever the connection and headers say, for an application that only serves HTTPS behind a proxy that ends TLS. The Secure flag and `__Host-` prefix of the session and CSRF cookies, and HSTS, then no longer hinge on the RealIP trust configuration.
 - **`middleware.RedirectHTTPS`** sends a plain-HTTP request to the same URL over https (308 by default), with `Skip` for health checks and an optional `Host`.
 - **RealIP warns once** when a peer on a private, link-local or shared address that it does not trust sends forwarding headers: most often a load balancer missing from `Trust`, which silently makes the scheme http and keys `RateLimit` and `Idempotency` on the balancer.
+- **Contrib modules** under `contrib/`, each its own Go module so the router keeps no dependencies: `contrib/redisstore` (a Redis `RateLimitQuotaStore` and `IdempotencyStore` that several instances share, with atomic Lua scripts and the Redis clock), `contrib/prometheus` (a request counter, duration and size histograms by method, route pattern and status, through `Router.Observe`), and `contrib/otel` (a server-span middleware that continues the caller's trace and puts `trace_id` on the logger, plus an `Observer` for the HTTP semantic-convention metrics). Until the next release they build against the router in this tree through a `replace`; the release pins them to its tag.
 
 ### Documentation
 

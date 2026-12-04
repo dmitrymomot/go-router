@@ -28,7 +28,7 @@ test:
     total="$(go tool cover -func="$profile" | awk '/^total:/ { gsub(/%/, "", $3); print $3 }')"; \
     printf 'total coverage: %s%%\n' "$total"; \
     awk -v total="$total" 'BEGIN { exit !(total + 0 >= 95) }'; \
-    for dir in benchmarks _examples/*/; do \
+    for dir in benchmarks _examples/*/ contrib/*/; do \
         [ -d "$dir" ] || continue; \
         (cd "$dir" && go test -race -count=1 ./...); \
     done
@@ -119,7 +119,7 @@ lint: fmt-check
     )
     # So is every example, and ./... skips a leading underscore too. The build
     # writes to /dev/null so no binary lands in the working tree.
-    for dir in _examples/*/; do
+    for dir in _examples/*/ contrib/*/; do
         # An unmatched glob stays literal, and cd would fail the recipe.
         [ -d "$dir" ] || continue
         (
@@ -137,7 +137,7 @@ analyze:
     set -euo pipefail
     # nilaway is deliberately absent: all four of its findings here were false
     # positives, and suppressing them would leave nothing behind.
-    for dir in . benchmarks _examples/*/; do
+    for dir in . benchmarks _examples/*/ contrib/*/; do
         # An unmatched glob stays literal, and cd would fail the recipe.
         [ -d "$dir" ] || continue
         (
@@ -152,7 +152,7 @@ golangci:
     # CI runs this recipe and not the action: the prebuilt binary of the action
     # is built with an older Go, which refuses a module targeting 1.27.
     set -eu; \
-    for dir in . benchmarks _examples/*/; do \
+    for dir in . benchmarks _examples/*/ contrib/*/; do \
         [ -d "$dir" ] || continue; \
         (cd "$dir" && go run {{ golangci }} run ./...); \
     done
@@ -160,7 +160,7 @@ golangci:
 # Report known vulnerabilities in the module and the toolchain
 vuln:
     set -eu; \
-    for dir in . benchmarks _examples/*/; do \
+    for dir in . benchmarks _examples/*/ contrib/*/; do \
         [ -d "$dir" ] || continue; \
         (cd "$dir" && go run {{ govulncheck }} ./...); \
     done
@@ -170,7 +170,7 @@ actionlint:
 
 cross:
     set -eu; \
-    for dir in . benchmarks _examples/*/; do \
+    for dir in . benchmarks _examples/*/ contrib/*/; do \
         [ -d "$dir" ] || continue; \
         (cd "$dir" && env GOOS=linux GOARCH=386 CGO_ENABLED=0 go test -exec=true -count=1 ./...); \
     done
