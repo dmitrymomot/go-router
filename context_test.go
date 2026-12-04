@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -672,4 +673,26 @@ func TestAddLogAttrsBuildsTheLoggerOnDemand(t *testing.T) {
 	if strings.Contains(buf.String(), "c=3") || strings.Contains(buf.String(), "a=1") {
 		t.Errorf("log = %q, want SetLogger(nil) to drop the attributes", buf.String())
 	}
+}
+
+// Goroutines of a handler may share Logger, as on a Base with no attributes:
+// building the logger of AddLogAttrs writes nothing the race detector sees.
+func TestLoggerIsSafeFromHandlerGoroutines(t *testing.T) {
+	r := newTestRouter()
+	r.Logger(slog.New(slog.DiscardHandler))
+	r.Use(func(next HandlerFunc[*tctx]) HandlerFunc[*tctx] {
+		return func(c *tctx) error {
+			c.base().AddLogAttrs(slog.String("request_id", "r1"))
+			return next(c)
+		}
+	})
+	r.GET("/", func(c *tctx) error {
+		var wg sync.WaitGroup
+		for range 4 {
+			wg.Go(func() { c.Logger().Info("work") })
+		}
+		wg.Wait()
+		return c.NoContent(http.StatusNoContent)
+	})
+	do(r, http.MethodGet, "/")
 }
