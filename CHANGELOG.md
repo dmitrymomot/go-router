@@ -4,6 +4,8 @@ All notable changes to this module are recorded here. The format follows [Keep a
 
 ## [Unreleased]
 
+## [0.12.0] - 2026-12-04
+
 ### Added
 
 - **Package `openapi`** (experimental): an OpenAPI 3.1 document from `Routes()`, the `openapi.Operation` each route carries as `Meta`, and its request and response types, read as `Bind` reads them (`param`, `query`, `header`, `cookie`, `form`, JSON). Path classes become schemas (`{id:int}` an integer, `{id:uuid}` a uuid), structs become shared components, and `openapi.Handler` serves the document. Generic types get valid component names (`Page_Item`), self-encoding types (uuids, `netip.Addr`, `json.RawMessage`) the schema of what they encode to, and `Options.Host` picks the routes of one host. It needs no dependency, so it lives in the module.
@@ -23,7 +25,7 @@ All notable changes to this module are recorded here. The format follows [Keep a
 - **`router.AssumeHTTPS(ctx)` and `middleware.AssumeHTTPS`** make `SchemeOf` report https whatever the connection and headers say, for an application that only serves HTTPS behind a proxy that ends TLS. The Secure flag and `__Host-` prefix of the session and CSRF cookies, and HSTS, then no longer hinge on the RealIP trust configuration.
 - **`middleware.RedirectHTTPS`** sends a plain-HTTP request to the same URL over https (308 by default), with `Skip` for health checks and an optional `Host`.
 - **RealIP warns once** when a peer on a private, link-local or shared address that it does not trust sends forwarding headers: most often a load balancer missing from `Trust`, which silently makes the scheme http and keys `RateLimit` and `Idempotency` on the balancer.
-- **Contrib modules** under `contrib/`, each its own Go module so the router keeps no dependencies: `contrib/redisstore` (a Redis `RateLimitQuotaStore` and `IdempotencyStore` that several instances share, with atomic Lua scripts and the Redis clock, a short claim lock (`LockTTL`) so a crash frees a key in minutes, and `FailOpen` for when Redis is down), `contrib/prometheus` (a request counter, duration and size histograms by method, route pattern and status, through `Router.Observe`), and `contrib/otel` (a server-span middleware that continues the caller's trace and puts `trace_id` on the logger, plus an `Observer` for the HTTP semantic-convention metrics). Until the next release they build against the router in this tree through a `replace`; the release pins them to its tag.
+- **Contrib modules** under `contrib/`, each its own Go module so the router keeps no dependencies: `contrib/redisstore` (a Redis `RateLimitQuotaStore` and `IdempotencyStore` that several instances share, with atomic Lua scripts and the Redis clock, a short claim lock (`LockTTL`) so a crash frees a key in minutes, and `FailOpen` for when Redis is down), `contrib/prometheus` (a request counter, duration and size histograms by method, route pattern and status, through `Router.Observe`), and `contrib/otel` (a server-span middleware that continues the caller's trace and puts `trace_id` on the logger, plus an `Observer` for the HTTP semantic-convention metrics). They are tagged on their own (`contrib/redisstore/v0.12.0`, ...) and require router v0.12.0.
 
 ### Documentation
 
@@ -763,7 +765,8 @@ A public and a private server can now run as one `serve.RunAll` call, the public
 
 The first release. See the [v0.1.0 tag](https://github.com/dmitrymomot/go-router/releases/tag/v0.1.0).
 
-[Unreleased]: https://github.com/dmitrymomot/go-router/compare/v0.11.0...HEAD
+[Unreleased]: https://github.com/dmitrymomot/go-router/compare/v0.12.0...HEAD
+[0.12.0]: https://github.com/dmitrymomot/go-router/compare/v0.11.0...v0.12.0
 [0.11.0]: https://github.com/dmitrymomot/go-router/compare/v0.10.0...v0.11.0
 [0.10.0]: https://github.com/dmitrymomot/go-router/compare/v0.9.0...v0.10.0
 [0.9.0]: https://github.com/dmitrymomot/go-router/compare/v0.8.1...v0.9.0
