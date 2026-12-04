@@ -30,6 +30,7 @@ package openapi
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net/http"
 	"reflect"
 	"slices"
@@ -281,9 +282,7 @@ func (g *generator) operation(method string, pathParams []pathParam, op Operatio
 		responses[strconv.Itoa(code)] = g.response(code, body)
 	}
 	out["responses"] = responses
-	for k, v := range op.Extra {
-		out[k] = v
-	}
+	maps.Copy(out, op.Extra)
 	return out
 }
 
@@ -352,9 +351,7 @@ func (g *generator) requestParts(t reflect.Type, method string, add func(in, nam
 
 func withDefault(schema map[string]any, d string) map[string]any {
 	out := make(map[string]any, len(schema)+1)
-	for k, v := range schema {
-		out[k] = v
-	}
+	maps.Copy(out, schema)
 	switch schema["type"] {
 	case "integer":
 		if n, err := strconv.ParseInt(d, 10, 64); err == nil {
@@ -386,8 +383,7 @@ func elemOf(t reflect.Type) reflect.Type {
 // fields walks the exported fields of t, embedded structs flattened.
 func fields(t reflect.Type) func(yield func(reflect.StructField) bool) {
 	return func(yield func(reflect.StructField) bool) {
-		for i := range t.NumField() {
-			f := t.Field(i)
+		for f := range t.Fields() {
 			if f.Anonymous && f.Tag.Get("json") == "" {
 				et := f.Type
 				for et.Kind() == reflect.Pointer {
