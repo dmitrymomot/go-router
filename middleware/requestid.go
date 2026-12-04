@@ -1,6 +1,7 @@
 package middleware
 
 import (
+	"log/slog"
 	"uuid"
 
 	"github.com/dmitrymomot/go-router"
@@ -17,16 +18,21 @@ const MaxRequestIDLength = 128
 // read and write, and an empty one takes [router.HeaderXRequestID]. Generator
 // builds an id, and a nil one takes a UUIDv7. DisableInbound drops the id the
 // client sent and always generates one, which suits a public endpoint.
+// DisableLogger keeps the id off the logger of the request.
 type RequestIDConfig[C router.Context] struct {
 	Skip           func(c C) bool
 	Header         string
 	Generator      func() string
 	DisableInbound bool
+	DisableLogger  bool
 }
 
 // RequestID gives each request an id: the one the client sent, or a new UUIDv7.
 // The id goes into the X-Request-Id header of the response and onto the
-// context, where [RequestIDFrom] reads it.
+// context, where [RequestIDFrom] reads it. It also goes onto the logger of the
+// request as request_id, so every line that c.Logger() writes, and the line of
+// the router for a failed request, carries it; [Logger] adds it to the access
+// line itself.
 //
 // An id from the client counts only when it has 1 to [MaxRequestIDLength]
 // letters, digits, dots, dashes and underscores; any other gets a new id, so
@@ -60,6 +66,11 @@ func RequestIDWithConfig[C router.Context](cfg RequestIDConfig[C]) router.Middle
 			}
 			c.Response().Header().Set(cfg.Header, id)
 			c.Set(RequestIDKey, id)
+			if !cfg.DisableLogger {
+				if b, ok := router.FromContext(c); ok {
+					b.SetLogger(b.Logger().With(slog.String("request_id", id)))
+				}
+			}
 			return next(c)
 		}
 	}

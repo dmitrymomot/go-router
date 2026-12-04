@@ -6,6 +6,10 @@ All notable changes to this module are recorded here. The format follows [Keep a
 
 ### Added
 
+- **`Base.SetLogger(l)`** sets the logger of the request, which `Base.Logger()` reports and the router logs a failure of the request with. **`middleware.RequestID` puts `request_id` on it**, so the lines a handler writes through `c.Logger()` and the router's `request failed` line correlate with the access line; `RequestIDConfig.DisableLogger` turns that off.
+- **`middleware.RateLimitQuotaStore`**, a store that can charge more than one unit and report the quota (`AllowN`, `RateLimitQuota`); the memory store implements it. With it, **`RateLimitConfig.Cost`** weighs an expensive route and **`RateLimitConfig.Headers`** sends the IETF draft `RateLimit` and `RateLimit-Policy` headers (named by `Policy`).
+- **`middleware.HeaderIdempotentReplayed`**: a replayed answer of `Idempotency` carries `Idempotent-Replayed: true`.
+- **The `cookie` bind tag** and **`Base.BindCookie[T]()`**: `Bind` fills a field tagged `cookie:"name"` from the cookies of the request, with the split option and `default`, and a JSON body cannot set such a field.
 - **`session.Sessions.Renew(c, expires)`** sets the cookie of the session of the request again with the same secret and a new lifetime, so a rolling session keeps its cookie as long as its row. `Renew` reports the new `session.ErrNoSession` for a request with no session.
 - **`session.Config.Roll`**, the rolling counterpart of `Touch`: it reports the new end of the row when it moved it, and the middleware re-sets the cookie until then. `Touch` could move the row forward, but the cookie kept the `Max-Age` of `Start`, so the browser dropped a session the database still held.
 - **`session.Config.LegacyCookie`**, a temporary aid to move sessions from an old cookie name (such as `session`) to the current one (such as `__Host-session`): read only when the current cookie is absent, it is moved to the current name and cleared. Remove it once the longest session has expired.

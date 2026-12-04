@@ -149,7 +149,8 @@ func Idempotency[C router.Context](store IdempotencyStore) router.Middleware[C] 
 //
 // A replay carries the header fields the handler set or removed, and the
 // Set-Cookie lines it added, on top of what the middleware in front set for the
-// repeat. A recorded cookie is left out when the repeat sets one of the same
+// repeat, and [HeaderIdempotentReplayed] set to "true", so a client and the
+// logs can tell it from a first answer. A recorded cookie is left out when the repeat sets one of the same
 // name. A replay never calls the error handler itself: an error goes back up
 // the chain.
 //
@@ -335,6 +336,10 @@ func runIdempotent[C router.Context](
 	return err
 }
 
+// HeaderIdempotentReplayed marks an answer that [Idempotency] replayed from its
+// store rather than ran, with the value "true".
+const HeaderIdempotentReplayed = "Idempotent-Replayed"
+
 func replayIdempotent(res *router.Response, rec *router.Recorded) error {
 	if rec.Truncated {
 		return router.ErrConflict.
@@ -360,6 +365,7 @@ func replayIdempotent(res *router.Response, rec *router.Recorded) error {
 		// A cookie the middleware in front already set for the repeat wins.
 		addMissingCookies(res.Header(), cookies)
 	}
+	h.Set(HeaderIdempotentReplayed, "true")
 	res.WriteHeader(rec.Status)
 	if len(rec.Body) == 0 {
 		return nil

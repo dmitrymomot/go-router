@@ -282,13 +282,36 @@ func (b *Base) mustNotBeAncestorOf(ctx context.Context, what string) {
 	}
 }
 
-// Logger reports the logger of the router, or [slog.Default] when the router
-// has none.
+// Logger reports the logger of the request that [Base.SetLogger] set, or else
+// the logger of the router, or [slog.Default] when the router has none.
 func (b *Base) Logger() *slog.Logger {
+	if l, ok := b.store[loggerKey].(*slog.Logger); ok {
+		return l
+	}
 	if l := b.opts().logger; l != nil {
 		return l
 	}
 	return slog.Default()
+}
+
+// loggerKey is the key of the store under which SetLogger keeps the logger of
+// the request.
+const loggerKey = "router.logger"
+
+// SetLogger makes l the logger that [Base.Logger] reports for the rest of the
+// request, and that the router logs a failure of the request with. A
+// middleware uses it to add attributes, such as the request id, to every
+// line the request logs:
+//
+//	b.SetLogger(b.Logger().With(slog.String("request_id", id)))
+//
+// A nil l restores the logger of the router.
+func (b *Base) SetLogger(l *slog.Logger) {
+	if l == nil {
+		delete(b.store, loggerKey)
+		return
+	}
+	b.Set(loggerKey, l)
 }
 
 // Response reports the response writer, which records the status and the
