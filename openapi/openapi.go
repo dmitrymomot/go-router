@@ -20,14 +20,28 @@
 // schemas under components, by their Go name.
 //
 // Routes without an Operation are listed with their path and method alone,
-// unless [Options] says to skip them. The schema covers the common shapes of
+// unless [Options] says to skip them. A route of every method, such as a
+// mount or a route of Any, is listed only with an Operation, and then under
+// GET, POST, PUT, PATCH and DELETE. The Operation is the last one in Meta,
+// as a value or a pointer. The schema covers the common shapes of
 // Go types; check the result once, and describe a type it cannot, such as an
 // interface field, through [Operation.Extra] or by editing the [Document].
+//
+// A type that encodes itself is described by how it encodes: a
+// json.Marshaler as any value, an encoding.TextMarshaler as a string, a
+// [16]byte named UUID as a uuid. A generic type is named after its type
+// arguments, Page[Item] as Page_Item.
+//
+// Limits: query, header and cookie parameters are never required, and a
+// request body lists no required fields; named string types get no enum,
+// pointers no null, and fields no description; only JSON responses are
+// described. Add what is missing through Extra or the Document.
 //
 // Experimental: this package may change in a minor release.
 package openapi
 
 import (
+	"encoding"
 	"encoding/json"
 	"fmt"
 	"maps"
@@ -76,8 +90,14 @@ type Info struct {
 // Options tunes [GenerateWithOptions]. OnlyDocumented leaves out the routes
 // that carry no [Operation]. Skip leaves out a route it reports true for,
 // such as the route of the document itself.
+//
+// Host keeps the routes of that host pattern and those of no host, since an
+// OpenAPI path has no host; a document per host serves an application of
+// several. Without Host, the first route of a method and path wins when two
+// hosts register the same one.
 type Options struct {
 	Skip           func(r router.Route) bool
+	Host           string
 	OnlyDocumented bool
 }
 
@@ -91,21 +111,17 @@ func Generate(routes []router.Route, info Info) Document {
 
 // GenerateWithOptions is [Generate] with options.
 func GenerateWithOptions(routes []router.Route, info Info, opts Options) Document {
-	g := &generator{schemas: map[string]any{}, names: map[reflect.Type]string{}}
+	g := &generator{schemas: map[string]any{}, names: map[reflect.Type]string{}, visiting: map[reflect.Type]bool{}}
 	paths := map[string]map[string]any{}
 	for _, rt := range routes {
 		if opts.Skip != nil && opts.Skip(rt) {
 			continue
 		}
-		documented := false
-		var desc Operation
-		for _, v := range slices.Backward(rt.Meta) {
-			if o, ok := v.(Operation); ok {
-				desc, documented = o, true
-				break
-			}
+		if opts.Host != "" && rt.Host != "" && rt.Host != opts.Host {
+			continue
 		}
-		if opts.OnlyDocumented && !documented {
+		desc, documented := operationOf(rt.Meta)
+		if (opts.OnlyDocumented || rt.Method == "*") && !documented {
 			continue
 		}
 		path, params := convertPattern(rt.Pattern)
@@ -119,6 +135,9 @@ func GenerateWithOptions(routes []router.Route, info Info, opts Options) Documen
 			paths[path] = item
 		}
 		for _, m := range methods {
+			if _, taken := item[strings.ToLower(m)]; taken {
+				continue
+			}
 			item[strings.ToLower(m)] = g.operation(m, params, desc)
 		}
 	}
@@ -146,6 +165,21 @@ func GenerateWithOptions(routes []router.Route, info Info, opts Options) Documen
 		doc["components"] = components
 	}
 	return doc
+}
+
+// operationOf reports the last Operation in meta, by value or pointer.
+func operationOf(meta []any) (Operation, bool) {
+	for _, v := range slices.Backward(meta) {
+		switch o := v.(type) {
+		case Operation:
+			return o, true
+		case *Operation:
+			if o != nil {
+				return *o, true
+			}
+		}
+	}
+	return Operation{}, false
 }
 
 // Handler serves doc as JSON. It encodes once, up front.
@@ -221,8 +255,9 @@ func convertPattern(p string) (string, []pathParam) {
 }
 
 type generator struct {
-	schemas map[string]any
-	names   map[reflect.Type]string
+	schemas  map[string]any
+	names    map[reflect.Type]string
+	visiting map[reflect.Type]bool
 }
 
 func (g *generator) operation(method string, pathParams []pathParam, op Operation) map[string]any {
@@ -247,8 +282,21 @@ func (g *generator) operation(method string, pathParams []pathParam, op Operatio
 
 	params := map[string]map[string]any{}
 	order := []string{}
+	inPattern := map[string]map[string]any{}
+	for _, pp := range pathParams {
+		inPattern[pp.name] = pp.schema
+	}
 	add := func(in, name string, schema any, required bool) {
 		key := in + ":" + name
+		if in == "path" {
+			ps, ok := inPattern[name]
+			if !ok {
+				return // the path has no such parameter
+			}
+			if _, done := params[key]; done && len(ps) > 1 {
+				return // the class of the pattern says more than the field
+			}
+		}
 		if _, ok := params[key]; !ok {
 			order = append(order, key)
 		}
@@ -341,7 +389,7 @@ func (g *generator) requestParts(t reflect.Type, method string, add func(in, nam
 	if len(jsonProps) > 0 && method != http.MethodGet && method != http.MethodHead {
 		content[router.MIMEApplicationJSON] = map[string]any{"schema": map[string]any{"type": "object", "properties": jsonProps}}
 	}
-	if len(formProps) > 0 {
+	if len(formProps) > 0 && method != http.MethodGet && method != http.MethodHead {
 		content[router.MIMEApplicationForm] = map[string]any{"schema": map[string]any{"type": "object", "properties": formProps}}
 	}
 	if len(content) > 0 {
@@ -384,7 +432,7 @@ func elemOf(t reflect.Type) reflect.Type {
 func fields(t reflect.Type) func(yield func(reflect.StructField) bool) {
 	return func(yield func(reflect.StructField) bool) {
 		for f := range t.Fields() {
-			if f.Anonymous && f.Tag.Get("json") == "" {
+			if name, _, _ := strings.Cut(f.Tag.Get("json"), ","); f.Anonymous && name == "" && f.Tag.Get("json") != "-" {
 				et := f.Type
 				for et.Kind() == reflect.Pointer {
 					et = et.Elem()
@@ -421,14 +469,35 @@ func jsonName(f reflect.StructField) (string, bool) {
 	return strings.Trim(name, "'"), true
 }
 
-var timeType = reflect.TypeFor[time.Time]()
+var (
+	timeType          = reflect.TypeFor[time.Time]()
+	rawMessageType    = reflect.TypeFor[json.RawMessage]()
+	jsonMarshalerType = reflect.TypeFor[json.Marshaler]()
+	textMarshalerType = reflect.TypeFor[encoding.TextMarshaler]()
+)
+
+// marshals reports whether t, or a pointer to it, implements iface.
+func marshals(t, iface reflect.Type) bool {
+	return t.Implements(iface) || reflect.PointerTo(t).Implements(iface)
+}
 
 func (g *generator) schema(t reflect.Type) map[string]any {
 	for t.Kind() == reflect.Pointer {
 		t = t.Elem()
 	}
-	if t == timeType {
+	// A type that encodes itself is not what its kind says: a uuid is a
+	// [16]byte, an address a struct.
+	switch {
+	case t == timeType:
 		return map[string]any{"type": "string", "format": "date-time"}
+	case t == rawMessageType:
+		return map[string]any{}
+	case t.Name() == "UUID" && t.Kind() == reflect.Array && t.Len() == 16 && t.Elem().Kind() == reflect.Uint8:
+		return map[string]any{"type": "string", "format": "uuid"}
+	case marshals(t, jsonMarshalerType):
+		return map[string]any{}
+	case marshals(t, textMarshalerType):
+		return map[string]any{"type": "string"}
 	}
 	switch t.Kind() {
 	case reflect.String:
@@ -446,6 +515,18 @@ func (g *generator) schema(t reflect.Type) map[string]any {
 		return s
 	case reflect.Float32, reflect.Float64:
 		return map[string]any{"type": "number"}
+	case reflect.Slice, reflect.Array, reflect.Map:
+		// A named type that holds itself, such as type T map[string]T,
+		// would recurse forever; its inner level is left open.
+		if t.Name() != "" {
+			if g.visiting[t] {
+				return map[string]any{}
+			}
+			g.visiting[t] = true
+			defer delete(g.visiting, t)
+		}
+	}
+	switch t.Kind() {
 	case reflect.Slice, reflect.Array:
 		if t.Elem().Kind() == reflect.Uint8 {
 			return map[string]any{"type": "string", "contentEncoding": "base64"}
@@ -465,15 +546,51 @@ func (g *generator) structRef(t reflect.Type) map[string]any {
 	}
 	name, ok := g.names[t]
 	if !ok {
-		name = t.Name()
+		base := componentName(t.Name())
+		name = base
 		for n := 2; g.schemas[name] != nil; n++ {
-			name = fmt.Sprintf("%s%d", t.Name(), n)
+			name = fmt.Sprintf("%s%d", base, n)
 		}
 		g.names[t] = name
 		g.schemas[name] = map[string]any{} // a placeholder, so a cycle ends
 		g.schemas[name] = g.structSchema(t)
 	}
 	return map[string]any{"$ref": "#/components/schemas/" + name}
+}
+
+// componentName makes a Go type name a valid component name, which allows
+// only letters, digits, '.', '_' and '-': Page[example.com/pkg.Item] becomes
+// Page_Item, with each type argument by its name alone.
+func componentName(goName string) string {
+	var b strings.Builder
+	flush := func(tok string) {
+		if tok == "" {
+			return
+		}
+		if i := strings.LastIndexByte(tok, '.'); i >= 0 {
+			tok = tok[i+1:]
+		}
+		if b.Len() > 0 {
+			b.WriteByte('_')
+		}
+		for _, r := range tok {
+			if r < 0x80 && (r == '_' || r == '-' || r >= '0' && r <= '9' || r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z') {
+				b.WriteRune(r)
+			} else {
+				b.WriteByte('_')
+			}
+		}
+	}
+	start := 0
+	for i := range len(goName) {
+		switch goName[i] {
+		case '[', ']', ',', '*', ' ':
+			flush(goName[start:i])
+			start = i + 1
+		}
+	}
+	flush(goName[start:])
+	return b.String()
 }
 
 func (g *generator) structSchema(t reflect.Type) map[string]any {
