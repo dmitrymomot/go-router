@@ -1,0 +1,215 @@
+package openapi_test
+
+import (
+	"encoding/json"
+	"net/http"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/dmitrymomot/go-router"
+	"github.com/dmitrymomot/go-router/openapi"
+	"github.com/dmitrymomot/go-router/routertest"
+)
+
+type appContext struct{ router.Base }
+
+type Address struct {
+	City string `json:"city"`
+}
+
+type User struct {
+	Created time.Time `json:"created"`
+	Manager *User     `json:"manager,omitempty"`
+	Name    string    `json:"name"`
+	Tags    []string  `json:"tags,omitzero"`
+	Address Address   `json:"address"`
+	Avatar  []byte    `json:"avatar,omitempty"`
+	Score   float64   `json:"score"`
+	ID      int64     `json:"id"`
+	Active  bool      `json:"active"`
+	secret  string
+}
+
+type ListUsers struct {
+	Fields []string `query:"fields,split"`
+	Limit  int      `query:"limit" default:"20"`
+	Trace  string   `header:"X-Trace"`
+	Theme  string   `cookie:"theme"`
+	Sort   string   `query:"sort" default:"name"`
+	Odd    int      `query:"odd" default:"x"`
+	Ratio  float64  `query:"ratio" default:"0.5"`
+	On     bool     `query:"on" default:"true"`
+}
+
+type CreateUser struct {
+	Org   string            `param:"org"`
+	Name  string            `json:"name"`
+	Extra map[string]string `json:"extra,omitempty"`
+}
+
+type Login struct {
+	Email string `form:"email"`
+}
+
+func newAPI() *router.Router[*appContext] {
+	r := router.New(func(http.ResponseWriter, *http.Request) *appContext { return new(appContext) })
+	noop := func(*appContext) error { return nil }
+	r.Meta(openapi.Operation{ID: "listUsers", Summary: "List", Tags: []string{"users"}, Request: ListUsers{}, Response: []User{}}).
+		GET("/orgs/{org}/users", noop)
+	r.Meta(openapi.Operation{
+		Summary: "Create", Request: &CreateUser{}, Response: User{}, Status: http.StatusCreated,
+		Responses: map[int]any{http.StatusConflict: nil, 499: nil}, Security: []string{"bearer"},
+		Deprecated: true, Description: "d", Extra: map[string]any{"x-internal": true},
+	}).POST("/orgs/{org}/users", noop)
+	r.Meta(openapi.Operation{Request: Login{}}).POST("/login", noop)
+	r.Meta(openapi.Operation{Request: []string{}}).PUT("/tags", noop)
+	r.GET("/users/{id:int}/files/{key:uuid}/{slug:slug}/{rest...}", noop)
+	r.GET("/re/{code:[a-z]{2}}", noop)
+	r.Any("/any", noop)
+	return r
+}
+
+func gen(t *testing.T, opts openapi.Options) map[string]any {
+	t.Helper()
+	doc := openapi.GenerateWithOptions(newAPI().Routes(), openapi.Info{
+		Title: "API", Version: "1", Description: "d", Servers: []string{"https://api.example.com"},
+		SecuritySchemes: map[string]any{"bearer": map[string]any{"type": "http", "scheme": "bearer"}},
+	}, opts)
+	b, err := json.Marshal(doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out map[string]any
+	if err := json.Unmarshal(b, &out); err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+func at(v any, path ...string) any {
+	for _, k := range path {
+		switch m := v.(type) {
+		case map[string]any:
+			v = m[k]
+		default:
+			return nil
+		}
+	}
+	return v
+}
+
+func TestGenerate(t *testing.T) {
+	doc := gen(t, openapi.Options{})
+	if doc["openapi"] != "3.1.0" || at(doc, "info", "title") != "API" {
+		t.Fatalf("doc = %v", doc)
+	}
+	list := at(doc, "paths", "/orgs/{org}/users", "get").(map[string]any)
+	if list["operationId"] != "listUsers" {
+		t.Errorf("operationId = %v", list["operationId"])
+	}
+	params, _ := json.Marshal(list["parameters"])
+	for _, want := range []string{
+		`"in":"path","name":"org","required":true`,
+		`"in":"query","name":"fields","schema":{"items":{"type":"string"},"type":"array"}`,
+		`"in":"query","name":"limit","schema":{"default":20,"type":"integer"}`,
+		`"in":"header","name":"X-Trace"`,
+		`"in":"cookie","name":"theme"`,
+		`"schema":{"default":"name","type":"string"}`,
+		`"schema":{"default":"x","type":"integer"}`,
+		`"schema":{"default":0.5,"type":"number"}`,
+		`"schema":{"default":true,"type":"boolean"}`,
+	} {
+		if !strings.Contains(string(params), want) {
+			t.Errorf("parameters = %s, want %s", params, want)
+		}
+	}
+	if list["requestBody"] != nil {
+		t.Errorf("a GET has a body: %v", list["requestBody"])
+	}
+	if at(list, "responses", "200", "content", "application/json", "schema", "items", "$ref") != "#/components/schemas/User" {
+		t.Errorf("response = %v", list["responses"])
+	}
+
+	create := at(doc, "paths", "/orgs/{org}/users", "post").(map[string]any)
+	if at(create, "requestBody", "content", "application/json", "schema", "properties", "name", "type") != "string" {
+		t.Errorf("body = %v", create["requestBody"])
+	}
+	if at(create, "requestBody", "content", "application/json", "schema", "properties", "Org") != nil {
+		t.Error("a param field is in the body")
+	}
+	if at(create, "responses", "201") == nil || at(create, "responses", "409", "description") != "Conflict" ||
+		at(create, "responses", "499", "description") != "Status 499" {
+		t.Errorf("responses = %v", create["responses"])
+	}
+	if create["deprecated"] != true || create["x-internal"] != true || create["security"] == nil {
+		t.Errorf("create = %v", create)
+	}
+
+	user := at(doc, "components", "schemas", "User").(map[string]any)
+	userJSON, _ := json.Marshal(user)
+	for _, want := range []string{
+		`"created":{"format":"date-time","type":"string"}`,
+		`"manager":{"$ref":"#/components/schemas/User"}`,
+		`"avatar":{"contentEncoding":"base64","type":"string"}`,
+		`"id":{"format":"int64","type":"integer"}`,
+		`"address":{"$ref":"#/components/schemas/Address"}`,
+	} {
+		if !strings.Contains(string(userJSON), want) {
+			t.Errorf("User = %s, want %s", userJSON, want)
+		}
+	}
+	required, _ := json.Marshal(user["required"])
+	if strings.Contains(string(required), "manager") || strings.Contains(string(required), "tags") || !strings.Contains(string(required), "name") {
+		t.Errorf("required = %s", required)
+	}
+	if strings.Contains(string(userJSON), "secret") {
+		t.Error("an unexported field is in the schema")
+	}
+
+	if at(doc, "paths", "/login", "post", "requestBody", "content", "application/x-www-form-urlencoded") == nil {
+		t.Error("the form body is missing")
+	}
+	if at(doc, "paths", "/tags", "put", "requestBody", "content", "application/json", "schema", "type") != "array" {
+		t.Error("a slice body is missing")
+	}
+	files, _ := json.Marshal(at(doc, "paths", "/users/{id}/files/{key}/{slug}/{rest}", "get", "parameters"))
+	for _, want := range []string{`"type":"integer"`, `"format":"uuid"`, `"pattern":"^[a-z0-9]+`} {
+		if !strings.Contains(string(files), want) {
+			t.Errorf("file params = %s, want %s", files, want)
+		}
+	}
+	if at(doc, "paths", "/re/{code}", "get") == nil {
+		t.Errorf("paths = %v", doc["paths"])
+	}
+	for _, m := range []string{"get", "post", "put", "patch", "delete"} {
+		if at(doc, "paths", "/any", m) == nil {
+			t.Errorf("Any is missing %s", m)
+		}
+	}
+	if at(doc, "servers") == nil || at(doc, "components", "securitySchemes", "bearer") == nil {
+		t.Error("servers or security schemes are missing")
+	}
+}
+
+func TestOnlyDocumentedAndSkip(t *testing.T) {
+	doc := gen(t, openapi.Options{OnlyDocumented: true, Skip: func(r router.Route) bool { return r.Pattern == "/login" }})
+	paths := doc["paths"].(map[string]any)
+	if paths["/any"] != nil || paths["/login"] != nil || paths["/tags"] == nil {
+		t.Errorf("paths = %v", paths)
+	}
+}
+
+func TestHandler(t *testing.T) {
+	r := newAPI()
+	doc := openapi.Generate(r.Routes(), openapi.Info{Title: "API", Version: "1"})
+	r.GET("/openapi.json", openapi.Handler[*appContext](doc))
+	routertest.Get(r, "/openapi.json").Expect(t).Status(http.StatusOK).ContentType(router.MIMEApplicationJSON).Contains(`"openapi":"3.1.0"`)
+
+	defer func() {
+		if recover() == nil {
+			t.Error("a document that does not encode did not panic")
+		}
+	}()
+	openapi.Handler[*appContext](openapi.Document{"bad": make(chan int)})
+}

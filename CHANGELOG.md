@@ -6,6 +6,7 @@ All notable changes to this module are recorded here. The format follows [Keep a
 
 ### Added
 
+- **Package `openapi`** (experimental): an OpenAPI 3.1 document from `Routes()`, the `openapi.Operation` each route carries as `Meta`, and its request and response types, read as `Bind` reads them (`param`, `query`, `header`, `cookie`, `form`, JSON). Path classes become schemas (`{id:int}` an integer, `{id:uuid}` a uuid), structs become shared components, and `openapi.Handler` serves the document. It needs no dependency, so it lives in the module.
 - **Package `hub`**: a pub/sub hub in the process for `sse` and `ws` (rooms, broadcast), with a buffer per subscriber and a slow-consumer `Policy`: `DropNewest` (default), `DropOldest` or `Disconnect`. `Subscription.C` feeds `sse.Serve` directly.
 - **`RequestIDConfig.TraceParent`** takes the trace id of a W3C `traceparent` header as the request id when the client sent none, and puts `trace_id` on the logger; `middleware.ParseTraceParent` reads the header.
 - **Package `signedurl`**: links that expire and cannot be changed, for downloads, email confirmation and unsubscribe. `Signer.Sign` covers the escaped path and the query (and the host with `BindHost`), `Signer.Verify` reports `ErrInvalid` or `ErrExpired`, and `signedurl.Require` answers 403. HMAC-SHA256 through `cookie.Codec`, with the same key rotation.
