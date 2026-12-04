@@ -21,7 +21,7 @@ Without these, `RateLimit` and `Idempotency` key every client as the balancer, t
 ## 3. Limits
 
 - [ ] **Body size.** `Router.MaxBodyBytes` sets the default (4 MiB); raise it on an upload route with `middleware.BodyLimit`. Since v0.12 the innermost `BodyLimit` wins, so a global `r.Use(BodyLimit(...))` plus a bigger one on the route works too.
-- [ ] **Timeouts.** `serve` sets `ReadHeaderTimeout` and `IdleTimeout`, and no `ReadTimeout` or `WriteTimeout`, so streams are not cut. Bound every other route with `middleware.Timeout`, which since v0.12 also puts its deadline on the reads of the body and the writes of the answer. Keep SSE, WebSocket and large downloads outside it, or set `ContextOnly`.
+- [ ] **Timeouts.** `serve` sets `ReadHeaderTimeout` and `IdleTimeout`, and no `ReadTimeout` or `WriteTimeout`, so streams are not cut. Bound every other route with `middleware.Timeout`, and set its `CutIO` (new in v0.12) so a slow client cannot hold a handler in a read of the body or a write of the answer; keep SSE, WebSocket and large downloads outside a Timeout with `CutIO`.
 - [ ] **Concurrency.** `middleware.Throttle` or `LoadShed` in front of expensive routes.
 - [ ] **Rate limits** per client (`RateLimit`), and per account on login and password reset. With more than one instance, the memory store counts per instance: use a shared store.
 
