@@ -6,7 +6,7 @@ All notable changes to this module are recorded here. The format follows [Keep a
 
 ### Added
 
-- **`Base.SetLogger(l)`** sets the logger of the request, which `Base.Logger()` reports and the router logs a failure of the request with. **`middleware.RequestID` puts `request_id` on it**, so the lines a handler writes through `c.Logger()` and the router's `request failed` line correlate with the access line; `RequestIDConfig.DisableLogger` turns that off.
+- **`Base.SetLogger(l)`** sets the logger of the request, and **`Base.AddLogAttrs(attrs...)`** adds attributes to it, built only when something logs, which `Base.Logger()` reports and the router logs a failure of the request with. **`middleware.RequestID` puts `request_id` on it**, so the lines a handler writes through `c.Logger()` and the router's `request failed` line correlate with the access line; `RequestIDConfig.DisableLogger` turns that off.
 - **`middleware.RateLimitQuotaStore`**, a store that can charge more than one unit and report the quota (`AllowN`, `RateLimitQuota`); the memory store implements it. With it, **`RateLimitConfig.Cost`** weighs an expensive route and **`RateLimitConfig.Headers`** sends the IETF draft `RateLimit` and `RateLimit-Policy` headers (named by `Policy`).
 - **`middleware.HeaderIdempotentReplayed`**: a replayed answer of `Idempotency` carries `Idempotent-Replayed: true`.
 - **The `cookie` bind tag** and **`Base.BindCookie[T]()`**: `Bind` fills a field tagged `cookie:"name"` from the cookies of the request, with the split option and `default`, and a JSON body cannot set such a field.
