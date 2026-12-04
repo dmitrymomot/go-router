@@ -119,3 +119,30 @@ func TestRequire(t *testing.T) {
 	}()
 	signedurl.Require[*appContext](nil)
 }
+
+func TestMethodIsBound(t *testing.T) {
+	s := signedurl.New(key)
+	exp := time.Now().Add(time.Hour)
+	get, _ := s.Sign("/files/a", exp)
+	for method, want := range map[string]error{
+		http.MethodGet: nil, http.MethodHead: nil, http.MethodPost: signedurl.ErrInvalid, http.MethodDelete: signedurl.ErrInvalid,
+	} {
+		if err := s.Verify(httptest.NewRequest(method, get, nil)); !errors.Is(err, want) {
+			t.Errorf("%s of a GET link = %v, want %v", method, err, want)
+		}
+	}
+	post, _ := s.SignMethod(http.MethodPost, "/unsubscribe?u=1", exp)
+	if err := s.Verify(httptest.NewRequest(http.MethodPost, post, nil)); err != nil {
+		t.Errorf("POST of a POST link = %v", err)
+	}
+	if err := s.Verify(httptest.NewRequest(http.MethodGet, post, nil)); !errors.Is(err, signedurl.ErrInvalid) {
+		t.Errorf("GET of a POST link = %v, want ErrInvalid", err)
+	}
+
+	anyMethod := signedurl.New(key)
+	anyMethod.AnyMethod = true
+	link, _ := anyMethod.Sign("/files/a", exp)
+	if err := anyMethod.Verify(httptest.NewRequest(http.MethodPost, link, nil)); err != nil {
+		t.Errorf("AnyMethod: POST = %v", err)
+	}
+}

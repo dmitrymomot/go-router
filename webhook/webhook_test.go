@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/dmitrymomot/go-router"
+	"github.com/dmitrymomot/go-router/middleware"
 	"github.com/dmitrymomot/go-router/webhook"
 )
 
@@ -183,5 +184,68 @@ func TestPanics(t *testing.T) {
 			}()
 			f()
 		}()
+	}
+}
+
+func TestEventIDs(t *testing.T) {
+	h := http.Header{}
+	h.Set("X-GitHub-Delivery", " d-1 ")
+	h.Set("Webhook-Id", "msg_1")
+	key := base64.StdEncoding.EncodeToString([]byte("0123456789abcdef"))
+	for name, tc := range map[string]struct {
+		v    webhook.Verifier
+		body string
+		want string
+	}{
+		"github":     {webhook.GitHub("s"), body, "d-1"},
+		"standard":   {webhook.Standard(key), body, "msg_1"},
+		"stripe":     {webhook.Stripe("s"), `{"id":"evt_1","type":"x"}`, "evt_1"},
+		"stripe bad": {webhook.Stripe("s"), `not json`, ""},
+		"hmac none":  {webhook.HMAC{Header: "X-Sig"}, body, ""},
+	} {
+		ider, ok := tc.v.(webhook.EventIDer)
+		if !ok {
+			t.Errorf("%s is not an EventIDer", name)
+			continue
+		}
+		if got := ider.EventID(h, []byte(tc.body)); got != tc.want {
+			t.Errorf("%s: EventID = %q, want %q", name, got, tc.want)
+		}
+	}
+}
+
+// A retry or a replay of one event runs the handler once, through
+// Idempotency keyed on the event id.
+func TestEventIDFeedsIdempotency(t *testing.T) {
+	var runs int
+	r := router.New(func(http.ResponseWriter, *http.Request) *appContext { return new(appContext) })
+	r.With(
+		webhook.Verify[*appContext](webhook.GitHub("s")),
+		middleware.IdempotencyWithConfig(middleware.IdempotencyConfig[*appContext]{
+			Store:   middleware.NewIdempotencyMemoryStore(time.Hour),
+			Sources: []middleware.TokenSource{webhook.EventIDSource},
+			Client:  func(*appContext) string { return "github" },
+		}),
+	).POST("/hook", func(c *appContext) error {
+		runs++
+		return c.String(http.StatusOK, webhook.EventID(c))
+	})
+	send := func(delivery, ip string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/hook", strings.NewReader(body))
+		req.RemoteAddr = ip + ":1234"
+		req.Header.Set("X-Hub-Signature-256", "sha256="+hex.EncodeToString(mac([]byte("s"), body)))
+		req.Header.Set("X-GitHub-Delivery", delivery)
+		rec := httptest.NewRecorder()
+		r.ServeHTTP(rec, req)
+		return rec
+	}
+	for _, ip := range []string{"192.0.2.1", "198.51.100.7"} {
+		if rec := send("d-1", ip); rec.Code != http.StatusOK || rec.Body.String() != "d-1" {
+			t.Errorf("d-1 from %s = %d %q", ip, rec.Code, rec.Body.String())
+		}
+	}
+	send("d-2", "192.0.2.1")
+	if runs != 2 {
+		t.Errorf("runs = %d, want 2 (d-1 once, d-2 once)", runs)
 	}
 }
