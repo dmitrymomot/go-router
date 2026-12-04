@@ -67,7 +67,7 @@ func TestTimeoutUnblocksASlowBody(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer conn.Close()
+	defer func() { _ = conn.Close() }()
 	if _, err := io.WriteString(conn, "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 1000\r\n\r\nab"); err != nil {
 		t.Fatal(err)
 	}
@@ -82,7 +82,7 @@ func TestTimeoutUnblocksASlowBody(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read the answer: %v", err)
 	}
-	res.Body.Close()
+	_ = res.Body.Close()
 	if res.StatusCode != http.StatusServiceUnavailable {
 		t.Errorf("status = %d, want 503", res.StatusCode)
 	}
@@ -107,7 +107,7 @@ func TestTimeoutUnblocksASlowReader(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer conn.Close()
+	defer func() { _ = conn.Close() }()
 	if _, err := io.WriteString(conn, "GET / HTTP/1.1\r\nHost: x\r\n\r\n"); err != nil {
 		t.Fatal(err)
 	}
@@ -132,7 +132,7 @@ func TestTimeoutClearsTheDeadlineForTheNextRequest(t *testing.T) {
 			t.Fatalf("request %d: %v", i, err)
 		}
 		_, _ = io.Copy(io.Discard, res.Body)
-		res.Body.Close()
+		_ = res.Body.Close()
 		if res.StatusCode != http.StatusOK {
 			t.Errorf("request %d: status = %d, want 200", i, res.StatusCode)
 		}
@@ -153,7 +153,7 @@ func TestTimeoutWithoutCutIOLeavesTheBodyAlone(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer conn.Close()
+	defer func() { _ = conn.Close() }()
 	if _, err := io.WriteString(conn, "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 4\r\n\r\nab"); err != nil {
 		t.Fatal(err)
 	}
@@ -185,7 +185,7 @@ func TestTimeoutCutIOLateErrorIsA503(t *testing.T) {
 		if err != nil {
 			t.Fatalf("h2=%v: %v", h2, err)
 		}
-		res.Body.Close()
+		_ = res.Body.Close()
 		<-done
 		if res.StatusCode != http.StatusServiceUnavailable {
 			t.Errorf("h2=%v: status = %d, want 503", h2, res.StatusCode)
@@ -207,7 +207,7 @@ func TestTimeoutCutIOLeavesHTTP2Alone(t *testing.T) {
 		t.Fatal(err)
 	}
 	body, _ := io.ReadAll(res.Body)
-	res.Body.Close()
+	_ = res.Body.Close()
 	<-done
 	if res.ProtoMajor != 2 || res.StatusCode != http.StatusOK || string(body) != "late" {
 		t.Errorf("HTTP/%d %d %q, want HTTP/2 200 late", res.ProtoMajor, res.StatusCode, body)
