@@ -651,3 +651,22 @@ func TestCSRFWithConfigRejectsACookieScopeWithoutAName(t *testing.T) {
 		middleware.CSRFWithConfig(middleware.CSRFConfig[*appContext]{CookieMaxAge: -time.Second})
 	})
 }
+
+// A form over the body limit answers 413, as the limit did before it moved
+// to the route, not a 403 for the token it could not read.
+func TestCSRFAnswersAnOversizedForm413(t *testing.T) {
+	r := newRouter()
+	r.Use(middleware.BodyLimit[*appContext](64), middleware.CSRF[*appContext])
+	h := func(c *appContext) error { return c.String(http.StatusOK, middleware.CSRFTokenFrom(c)) }
+	r.GET("/", h)
+	r.POST("/", h)
+	token, ck := csrfSession(t, r)
+	form := url.Values{middleware.DefaultCSRFFormField: {token}, "text": {strings.Repeat("x", 200)}}
+	req := withCookie(httptest.NewRequest(http.MethodPost, "/", strings.NewReader(form.Encode())), ck)
+	req.Header.Set(router.HeaderContentType, router.MIMEApplicationForm)
+	rec := httptest.NewRecorder()
+	r.ServeHTTP(rec, req)
+	if rec.Code != http.StatusRequestEntityTooLarge {
+		t.Errorf("status = %d, want 413", rec.Code)
+	}
+}
