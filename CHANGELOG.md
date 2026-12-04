@@ -6,6 +6,10 @@ All notable changes to this module are recorded here. The format follows [Keep a
 
 ### Added
 
+- **Package `signedurl`**: links that expire and cannot be changed, for downloads, email confirmation and unsubscribe. `Signer.Sign` covers the escaped path and the query (and the host with `BindHost`), `Signer.Verify` reports `ErrInvalid` or `ErrExpired`, and `signedurl.Require` answers 403. HMAC-SHA256 through `cookie.Codec`, with the same key rotation.
+- **Package `webhook`**: `webhook.Verify` checks the signature of an incoming webhook over the raw body before the handler, and puts the body back for `Bind`. Presets `Stripe`, `GitHub` and `Standard` (Standard Webhooks: Svix, Clerk, Resend, ...), and `HMAC` for any other scheme; timestamps are checked against a 5-minute tolerance; several secrets allow a rotation.
+- **`middleware.CacheControl`**: public or private, `max-age`, `s-maxage`, `stale-while-revalidate`, `stale-if-error`, `immutable` and the rest, set before the handler, which can override it. Error answers go out without it.
+- **Package `upload`**: `upload.Open` and `OpenAll` check each file of a multipart form against a size cap and a list of types sniffed from the content (`image/*` wildcards), and answer 413 or 415 naming the field.
 - **`Base.SetLogger(l)`** sets the logger of the request, which `Base.Logger()` reports and the router logs a failure of the request with. **`middleware.RequestID` puts `request_id` on it**, so the lines a handler writes through `c.Logger()` and the router's `request failed` line correlate with the access line; `RequestIDConfig.DisableLogger` turns that off.
 - **`middleware.RateLimitQuotaStore`**, a store that can charge more than one unit and report the quota (`AllowN`, `RateLimitQuota`); the memory store implements it. With it, **`RateLimitConfig.Cost`** weighs an expensive route and **`RateLimitConfig.Headers`** sends the IETF draft `RateLimit` and `RateLimit-Policy` headers (named by `Policy`).
 - **`middleware.HeaderIdempotentReplayed`**: a replayed answer of `Idempotency` carries `Idempotent-Replayed: true`.
