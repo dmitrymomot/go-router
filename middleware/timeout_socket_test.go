@@ -57,7 +57,7 @@ func waitHandler(t *testing.T, done <-chan error, within time.Duration) error {
 // A client that sends its headers and then the body a byte at a time, or not
 // at all, cannot hold the handler past the deadline.
 func TestTimeoutUnblocksASlowBody(t *testing.T) {
-	srv, done := slowServer(t, middleware.TimeoutConfig[*appContext]{Duration: socketTimeout},
+	srv, done := slowServer(t, middleware.TimeoutConfig[*appContext]{Duration: socketTimeout, CutIO: true},
 		func(c *appContext) error {
 			_, err := io.ReadAll(c.Request().Body)
 			return err
@@ -92,7 +92,7 @@ func TestTimeoutUnblocksASlowBody(t *testing.T) {
 // deadline.
 func TestTimeoutUnblocksASlowReader(t *testing.T) {
 	chunk := []byte(strings.Repeat("x", 64<<10))
-	srv, done := slowServer(t, middleware.TimeoutConfig[*appContext]{Duration: socketTimeout},
+	srv, done := slowServer(t, middleware.TimeoutConfig[*appContext]{Duration: socketTimeout, CutIO: true},
 		func(c *appContext) error {
 			c.Response().WriteHeader(http.StatusOK)
 			for range 4096 { // 256 MiB, far more than the socket buffers hold
@@ -122,7 +122,7 @@ func TestTimeoutUnblocksASlowReader(t *testing.T) {
 // A request that finishes in time leaves no deadline on the connection, so a
 // second request on it, after the first deadline passed, still works.
 func TestTimeoutClearsTheDeadlineForTheNextRequest(t *testing.T) {
-	srv, done := slowServer(t, middleware.TimeoutConfig[*appContext]{Duration: socketTimeout},
+	srv, done := slowServer(t, middleware.TimeoutConfig[*appContext]{Duration: socketTimeout, CutIO: true},
 		func(c *appContext) error { return c.String(http.StatusOK, "ok") })
 
 	client := srv.Client()
@@ -141,9 +141,9 @@ func TestTimeoutClearsTheDeadlineForTheNextRequest(t *testing.T) {
 	}
 }
 
-// ContextOnly keeps the connection free of the deadline, as before v0.12.
-func TestTimeoutContextOnlyLeavesTheBodyAlone(t *testing.T) {
-	srv, done := slowServer(t, middleware.TimeoutConfig[*appContext]{Duration: socketTimeout, ContextOnly: true},
+// Without CutIO the connection keeps no deadline, as before v0.12.
+func TestTimeoutWithoutCutIOLeavesTheBodyAlone(t *testing.T) {
+	srv, done := slowServer(t, middleware.TimeoutConfig[*appContext]{Duration: socketTimeout},
 		func(c *appContext) error {
 			_, err := io.ReadAll(c.Request().Body)
 			return err
@@ -164,4 +164,64 @@ func TestTimeoutContextOnlyLeavesTheBodyAlone(t *testing.T) {
 	if err := waitHandler(t, done, 2*time.Second); err != nil {
 		t.Errorf("the read failed with %v, want the whole body", err)
 	}
+}
+
+// A handler that outlives the deadline and returns the cancellation gets the
+// timeout answer, although the read deadline of CutIO fired the background
+// read of net/http and canceled the request context meanwhile.
+func TestTimeoutCutIOLateErrorIsA503(t *testing.T) {
+	for _, h2 := range []bool{false, true} {
+		srv, done := slowServer(t, middleware.TimeoutConfig[*appContext]{Duration: socketTimeout, CutIO: true},
+			func(c *appContext) error {
+				time.Sleep(3 * socketTimeout)
+				return c.Err()
+			})
+		client := srv.Client()
+		if h2 {
+			srv = h2Server(t, srv)
+			client = srv.Client()
+		}
+		res, err := client.Get(srv.URL)
+		if err != nil {
+			t.Fatalf("h2=%v: %v", h2, err)
+		}
+		res.Body.Close()
+		<-done
+		if res.StatusCode != http.StatusServiceUnavailable {
+			t.Errorf("h2=%v: status = %d, want 503", h2, res.StatusCode)
+		}
+	}
+}
+
+// A handler that answers late keeps its answer on HTTP/2: CutIO puts no
+// deadline on a stream, which would reset it.
+func TestTimeoutCutIOLeavesHTTP2Alone(t *testing.T) {
+	srv, done := slowServer(t, middleware.TimeoutConfig[*appContext]{Duration: socketTimeout, CutIO: true},
+		func(c *appContext) error {
+			time.Sleep(2 * socketTimeout)
+			return c.String(http.StatusOK, "late")
+		})
+	srv = h2Server(t, srv)
+	res, err := srv.Client().Get(srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(res.Body)
+	res.Body.Close()
+	<-done
+	if res.ProtoMajor != 2 || res.StatusCode != http.StatusOK || string(body) != "late" {
+		t.Errorf("HTTP/%d %d %q, want HTTP/2 200 late", res.ProtoMajor, res.StatusCode, body)
+	}
+}
+
+// h2Server serves the handler of srv over TLS with HTTP/2 instead.
+func h2Server(t *testing.T, srv *httptest.Server) *httptest.Server {
+	t.Helper()
+	h := srv.Config.Handler
+	srv.Close()
+	s := httptest.NewUnstartedServer(h)
+	s.EnableHTTP2 = true
+	s.StartTLS()
+	t.Cleanup(s.Close)
+	return s
 }
