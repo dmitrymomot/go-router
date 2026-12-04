@@ -1,6 +1,7 @@
 package router
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"log/slog"
@@ -642,5 +643,33 @@ func TestAssumeHTTPS(t *testing.T) {
 	req = req.WithContext(AssumeHTTPS(req.Context()))
 	if got := SchemeOf(req); got != "https" {
 		t.Errorf("SchemeOf after AssumeHTTPS = %q, want https", got)
+	}
+}
+
+func TestAddLogAttrsBuildsTheLoggerOnDemand(t *testing.T) {
+	var buf bytes.Buffer
+	b := newBase("/")
+	b.ropts = &routerOpts{logger: slog.New(slog.NewTextHandler(&buf, nil))}
+	b.AddLogAttrs()
+	b.AddLogAttrs(slog.String("a", "1"))
+	b.AddLogAttrs(slog.String("b", "2"))
+	if _, ok := b.store[loggerKey]; ok {
+		t.Fatal("AddLogAttrs built the logger before anything asked for it")
+	}
+	l := b.Logger()
+	if b.Logger() != l {
+		t.Error("the built logger is not kept")
+	}
+	l.Info("x")
+	if !strings.Contains(buf.String(), "a=1 b=2") {
+		t.Errorf("log = %q, want both attributes", buf.String())
+	}
+
+	buf.Reset()
+	b.AddLogAttrs(slog.String("c", "3"))
+	b.SetLogger(nil)
+	b.Logger().Info("y")
+	if strings.Contains(buf.String(), "c=3") || strings.Contains(buf.String(), "a=1") {
+		t.Errorf("log = %q, want SetLogger(nil) to drop the attributes", buf.String())
 	}
 }

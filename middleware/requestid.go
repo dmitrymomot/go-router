@@ -1,7 +1,6 @@
 package middleware
 
 import (
-	"cmp"
 	"log/slog"
 	"strings"
 	"uuid"
@@ -74,17 +73,20 @@ func RequestIDWithConfig[C router.Context](cfg RequestIDConfig[C]) router.Middle
 				traceID, _, _ = ParseTraceParent(c.Request().Header.Get(HeaderTraceParent))
 			}
 			if !validRequestID(id) {
-				id = cmp.Or(traceID, cfg.Generator())
+				id = traceID
+				if id == "" {
+					id = cfg.Generator()
+				}
 			}
 			c.Response().Header().Set(cfg.Header, id)
 			c.Set(RequestIDKey, id)
 			if !cfg.DisableLogger {
 				if b, ok := router.FromContext(c); ok {
-					l := b.Logger().With(slog.String("request_id", id))
 					if traceID != "" && traceID != id {
-						l = l.With(slog.String("trace_id", traceID))
+						b.AddLogAttrs(slog.String("request_id", id), slog.String("trace_id", traceID))
+					} else {
+						b.AddLogAttrs(slog.String("request_id", id))
 					}
-					b.SetLogger(l)
 				}
 			}
 			return next(c)
