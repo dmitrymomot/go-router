@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -292,26 +293,35 @@ func (b *Base) Logger() *slog.Logger {
 			l = slog.Default()
 		}
 	}
-	if attrs, ok := b.store[logAttrsKey].([]slog.Attr); ok {
-		l = l.With(attrsToAny(attrs)...)
-		delete(b.store, logAttrsKey)
-		b.Set(loggerKey, l)
+	if lz, ok := b.store[logAttrsKey].(*lazyLogger); ok {
+		// Logger only reads the store, so handler goroutines may share it.
+		lz.once.Do(func() { lz.l = l.With(attrsToAny(lz.attrs)...) })
+		return lz.l
 	}
 	return l
+}
+
+// lazyLogger holds the attributes of AddLogAttrs and the logger built from
+// them on the first call of Logger.
+type lazyLogger struct {
+	l     *slog.Logger
+	attrs []slog.Attr
+	once  sync.Once
 }
 
 // AddLogAttrs adds attributes to the logger that [Base.Logger] reports for the
 // rest of the request. The logger is built only when something asks for it,
 // so a request that logs nothing pays for no logger; it is how a middleware
-// puts the request id on every line the request logs.
+// puts the request id on every line the request logs. Like [Base.Set], it is
+// for the middleware before the handler, not for goroutines of the handler.
 func (b *Base) AddLogAttrs(attrs ...slog.Attr) {
 	if len(attrs) == 0 {
 		return
 	}
-	if pending, ok := b.store[logAttrsKey].([]slog.Attr); ok {
-		attrs = append(pending, attrs...)
+	if lz, ok := b.store[logAttrsKey].(*lazyLogger); ok {
+		attrs = append(slices.Clip(lz.attrs), attrs...)
 	}
-	b.Set(logAttrsKey, attrs)
+	b.Set(logAttrsKey, &lazyLogger{attrs: attrs})
 }
 
 func attrsToAny(attrs []slog.Attr) []any {
