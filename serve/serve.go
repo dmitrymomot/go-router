@@ -104,7 +104,9 @@ func Stopping(ctx context.Context) <-chan struct{} { return drain.Stopping(ctx) 
 // ReadTimeout has no default, because the right bound depends on the size of
 // the uploads the server takes; set it when no route accepts a large body.
 // WriteTimeout stays zero on purpose, so a server-sent event stream is not cut
-// off; bound a plain handler with a timeout middleware instead.
+// off; bound a plain handler with middleware.Timeout instead, which puts its
+// deadline on the reads of the body and the writes of the answer too, so a
+// slow client cannot hold the handler past it.
 //
 // Once the drain starts, Run closes the channel of [Draining], so a long-lived
 // handler such as a server-sent event stream ends on its own and the drain
