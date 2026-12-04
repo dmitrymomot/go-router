@@ -213,3 +213,51 @@ func TestAssumeHTTPSGivesTheHostCookie(t *testing.T) {
 		t.Errorf("Set-Cookie = %v, want a Secure %s", res.Cookies(), session.DefaultHostCookie)
 	}
 }
+
+// A session that Find starts in place of the one the cookie names keeps its
+// cookie and its row: Roll and the legacy rename must not write the old ones
+// back over them.
+func TestFindStartKeepsItsCookieUnderRollAndLegacy(t *testing.T) {
+	tab := newTable()
+	ended := session.NewToken()
+	var sessions *session.Sessions[*appContext, Row]
+	var rolled bool
+	sessions = session.New[*appContext](session.Config[Row]{
+		LegacyCookie: "old_sid",
+		Roll: func(context.Context, Row) (time.Time, error) {
+			rolled = true
+			return time.Now().Add(time.Hour), nil
+		},
+		Find: func(ctx context.Context, hash []byte) (Row, error) {
+			c := ctx.(*appContext)
+			tok := session.NewToken()
+			row := tab.insert("admin", tok.Hash)
+			//nolint:contextcheck // c is ctx itself, the handler context.
+			if err := sessions.Start(c, tok, row, time.Now().Add(time.Hour)); err != nil {
+				return Row{}, err
+			}
+			return row, nil
+		},
+	})
+	r := app(tab, sessions)
+	for _, name := range []string{session.DefaultCookie, "old_sid"} {
+		rolled = false
+		res := routertest.Get(r, "/show", routertest.Cookie(&http.Cookie{Name: name, Value: ended.Secret}))
+		res.Expect(t).Body("admin")
+		var mains int
+		for _, ck := range res.Cookies() {
+			if ck.Name == session.DefaultCookie {
+				mains++
+				if ck.Value == ended.Secret || ck.MaxAge <= 0 {
+					t.Errorf("%s: session cookie = %v, want the new session", name, ck)
+				}
+			}
+		}
+		if mains != 1 || rolled {
+			t.Errorf("%s: %d session cookies, rolled %v; want one and no roll", name, mains, rolled)
+		}
+		if old := sessionCookie(t, res, "old_sid"); name == "old_sid" && (old == nil || old.MaxAge >= 0) {
+			t.Errorf("the legacy cookie = %v, want it deleted", old)
+		}
+	}
+}
