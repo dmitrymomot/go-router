@@ -420,8 +420,9 @@ func (b *Base) ClientIP() string {
 // Scheme reports "https" or "http". See [SchemeOf].
 func (b *Base) Scheme() string { return SchemeOf(b.req) }
 
-// SchemeOf reports "https" when the connection is TLS or when
-// X-Forwarded-Proto names https, and "http" otherwise.
+// SchemeOf reports "https" when the connection is TLS, when the context of r
+// went through [AssumeHTTPS], or when X-Forwarded-Proto names https, and
+// "http" otherwise.
 //
 // The header counts whoever sent it. The RealIP middleware in front by default
 // keeps only a trusted proxy's header, reduced to one value.
@@ -429,7 +430,7 @@ func (b *Base) Scheme() string { return SchemeOf(b.req) }
 // sets the scheme by sending X-Forwarded-Proto itself, and Secure (HSTS) and
 // CSRF (the Secure flag and the __Host- prefix of its cookie) trust that.
 func SchemeOf(r *http.Request) string {
-	if r.TLS != nil {
+	if r.TLS != nil || r.Context().Value(assumeHTTPSKey{}) != nil {
 		return "https"
 	}
 	proto, _, _ := strings.Cut(r.Header.Get(HeaderXForwardedProto), ",")
@@ -438,6 +439,18 @@ func SchemeOf(r *http.Request) string {
 	}
 	return "http"
 }
+
+// AssumeHTTPS marks ctx so that [SchemeOf] reports "https" for a request that
+// carries it, whatever the connection and the headers say. An application that
+// only ever serves HTTPS, behind a proxy that ends TLS, uses it so that the
+// Secure flag and the __Host- prefix of the session and CSRF cookies, and
+// HSTS, do not hinge on the proxy configuration of RealIP. The AssumeHTTPS
+// middleware applies it to every request.
+func AssumeHTTPS(ctx context.Context) context.Context {
+	return context.WithValue(ctx, assumeHTTPSKey{}, struct{}{})
+}
+
+type assumeHTTPSKey struct{}
 
 // UserAgent reports the User-Agent header.
 func (b *Base) UserAgent() string { return b.req.UserAgent() }

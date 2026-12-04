@@ -633,3 +633,14 @@ func TestTrailingSlash(t *testing.T) {
 		}
 	}
 }
+
+func TestAssumeHTTPS(t *testing.T) {
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	if got := SchemeOf(req); got != "http" {
+		t.Fatalf("SchemeOf = %q, want http", got)
+	}
+	req = req.WithContext(AssumeHTTPS(req.Context()))
+	if got := SchemeOf(req); got != "https" {
+		t.Errorf("SchemeOf after AssumeHTTPS = %q, want https", got)
+	}
+}

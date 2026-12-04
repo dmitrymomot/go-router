@@ -4,6 +4,15 @@ All notable changes to this module are recorded here. The format follows [Keep a
 
 ## [Unreleased]
 
+### Added
+
+- **`session.Sessions.Renew(c, expires)`** sets the cookie of the session of the request again with the same secret and a new lifetime, so a rolling session keeps its cookie as long as its row. `Renew` reports the new `session.ErrNoSession` for a request with no session.
+- **`session.Config.Roll`**, the rolling counterpart of `Touch`: it reports the new end of the row when it moved it, and the middleware re-sets the cookie until then. `Touch` could move the row forward, but the cookie kept the `Max-Age` of `Start`, so the browser dropped a session the database still held.
+- **`session.Config.LegacyCookie`**, a temporary aid to move sessions from an old cookie name (such as `session`) to the current one (such as `__Host-session`): read only when the current cookie is absent, it is moved to the current name and cleared. Remove it once the longest session has expired.
+- **`router.AssumeHTTPS(ctx)` and `middleware.AssumeHTTPS`** make `SchemeOf` report https whatever the connection and headers say, for an application that only serves HTTPS behind a proxy that ends TLS. The Secure flag and `__Host-` prefix of the session and CSRF cookies, and HSTS, then no longer hinge on the RealIP trust configuration.
+- **`middleware.RedirectHTTPS`** sends a plain-HTTP request to the same URL over https (308 by default), with `Skip` for health checks and an optional `Host`.
+- **RealIP warns once** when a peer on a private, link-local or shared address that it does not trust sends forwarding headers: most often a load balancer missing from `Trust`, which silently makes the scheme http and keys `RateLimit` and `Idempotency` on the balancer.
+
 ### Fixed
 
 - **An error that is `context.Canceled` on a live request is a 500, not an empty 200.** Since v0.10, the router took any error that wraps `context.Canceled` for a client that went away and skipped the error handler, so a handler that failed on a context the server canceled (an errgroup sibling, a `singleflight` caller, a pool that closed at shutdown, a query on a job context) answered `200` with no body and logged at debug as 499. Only the context of the request now says the client left. On a live request such an error reaches the error handler as `ErrInternalServerError` wrapping it, and is logged at error. An `HTTPError` or a `StatusCoder` in the error keeps its status. `Render`, `RenderStream` and `sse.Writer.SendComponent` make a canceled failure of a live request a 500 too.

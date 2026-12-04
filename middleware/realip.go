@@ -3,10 +3,12 @@ package middleware
 import (
 	"cmp"
 	"iter"
+	"log/slog"
 	"net/http"
 	"net/netip"
 	"slices"
 	"strings"
+	"sync/atomic"
 
 	"github.com/dmitrymomot/go-router"
 	"github.com/dmitrymomot/go-router/internal/ja4"
@@ -183,6 +185,9 @@ func RealIPWithConfig[C router.Context](cfg RealIPConfig[C]) router.Middleware[C
 		})
 	})
 
+	// warned keeps the warning of an untrusted private peer to one line per
+	// middleware, since a misconfigured balancer sends every request.
+	var warned atomic.Bool
 	return func(next router.HandlerFunc[C]) router.HandlerFunc[C] {
 		return func(c C) error {
 			if skipped(cfg.Skip, c) {
@@ -190,6 +195,9 @@ func RealIPWithConfig[C router.Context](cfg RealIPConfig[C]) router.Middleware[C
 			}
 			req := c.Request()
 			h, vouched := cfg.client(req)
+			if !vouched && !warned.Load() {
+				warnUntrustedProxy(c, &warned)
+			}
 
 			var proto string
 			var fix bool
@@ -245,6 +253,40 @@ func RealIPWithConfig[C router.Context](cfg RealIPConfig[C]) router.Middleware[C
 			return next(c)
 		}
 	}
+}
+
+// warnUntrustedProxy logs, once, a peer on a private network that sends
+// forwarding headers RealIP does not trust. That is most often a load balancer
+// missing from Trust: the scheme then reads http, so session and CSRF cookies
+// lose Secure and the __Host- prefix, HSTS is not sent, and RateLimit and
+// Idempotency key every client as the balancer. Nothing else fails loudly.
+func warnUntrustedProxy(c router.Context, warned *atomic.Bool) {
+	req := c.Request()
+	peer, _, ok := splitHop(req.RemoteAddr)
+	if !ok {
+		return
+	}
+	addr := peer.Addr().Unmap()
+	if !addr.IsPrivate() && !addr.IsLinkLocalUnicast() && !sharedAddressSpace.Contains(addr) {
+		return
+	}
+	if len(req.Header.Values(router.HeaderXForwardedFor)) == 0 &&
+		len(req.Header.Values(router.HeaderXForwardedProto)) == 0 &&
+		len(req.Header.Values(router.HeaderForwarded)) == 0 {
+		return
+	}
+	if !warned.CompareAndSwap(false, true) {
+		return
+	}
+	log := slog.Default()
+	if b, ok := router.FromContext(c); ok {
+		log = b.Logger()
+	}
+	log.WarnContext(req.Context(),
+		"middleware: RealIP dropped the forwarding headers of an untrusted peer on a private network; "+
+			"if it is your load balancer, add it to RealIPConfig.Trust (NewTrustSet trusts the private ranges), "+
+			"or the scheme reads http and every client shares its address",
+		slog.String("peer", addr.String()))
 }
 
 // fingerprints reads the JA4 and the JA3 that a trusted edge reported, each
