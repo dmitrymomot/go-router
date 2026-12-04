@@ -285,18 +285,50 @@ func (b *Base) mustNotBeAncestorOf(ctx context.Context, what string) {
 // Logger reports the logger of the request that [Base.SetLogger] set, or else
 // the logger of the router, or [slog.Default] when the router has none.
 func (b *Base) Logger() *slog.Logger {
-	if l, ok := b.store[loggerKey].(*slog.Logger); ok {
-		return l
+	l, ok := b.store[loggerKey].(*slog.Logger)
+	if !ok {
+		l = b.opts().logger
+		if l == nil {
+			l = slog.Default()
+		}
 	}
-	if l := b.opts().logger; l != nil {
-		return l
+	if attrs, ok := b.store[logAttrsKey].([]slog.Attr); ok {
+		l = l.With(attrsToAny(attrs)...)
+		delete(b.store, logAttrsKey)
+		b.Set(loggerKey, l)
 	}
-	return slog.Default()
+	return l
+}
+
+// AddLogAttrs adds attributes to the logger that [Base.Logger] reports for the
+// rest of the request. The logger is built only when something asks for it,
+// so a request that logs nothing pays for no logger; it is how a middleware
+// puts the request id on every line the request logs.
+func (b *Base) AddLogAttrs(attrs ...slog.Attr) {
+	if len(attrs) == 0 {
+		return
+	}
+	if pending, ok := b.store[logAttrsKey].([]slog.Attr); ok {
+		attrs = append(pending, attrs...)
+	}
+	b.Set(logAttrsKey, attrs)
+}
+
+func attrsToAny(attrs []slog.Attr) []any {
+	args := make([]any, len(attrs))
+	for i, a := range attrs {
+		args[i] = a
+	}
+	return args
 }
 
 // loggerKey is the key of the store under which SetLogger keeps the logger of
-// the request.
-const loggerKey = "router.logger"
+// the request, and logAttrsKey the one of the attributes AddLogAttrs holds
+// until the logger is built.
+const (
+	loggerKey   = "router.logger"
+	logAttrsKey = "router.logattrs"
+)
 
 // SetLogger makes l the logger that [Base.Logger] reports for the rest of the
 // request, and that the router logs a failure of the request with. A
@@ -305,8 +337,11 @@ const loggerKey = "router.logger"
 //
 //	b.SetLogger(b.Logger().With(slog.String("request_id", id)))
 //
-// A nil l restores the logger of the router.
+// A nil l restores the logger of the router. Either way it drops the
+// attributes that [Base.AddLogAttrs] added and no logger carries yet, so
+// build l from Logger to keep them.
 func (b *Base) SetLogger(l *slog.Logger) {
+	delete(b.store, logAttrsKey)
 	if l == nil {
 		delete(b.store, loggerKey)
 		return

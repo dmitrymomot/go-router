@@ -68,7 +68,7 @@ func RequestIDWithConfig[C router.Context](cfg RequestIDConfig[C]) router.Middle
 			c.Set(RequestIDKey, id)
 			if !cfg.DisableLogger {
 				if b, ok := router.FromContext(c); ok {
-					b.SetLogger(b.Logger().With(slog.String("request_id", id)))
+					b.AddLogAttrs(slog.String("request_id", id))
 				}
 			}
 			return next(c)
