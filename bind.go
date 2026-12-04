@@ -25,8 +25,8 @@ const defaultMaxMultipartMemory int64 = 32 << 20
 
 // Bind fills a T from the request and validates it. T is a struct or a
 // pointer to one, and names the source of each field with a struct tag:
-// `param` for a route parameter, `query`, `header`, and `json` or `form` for
-// the body. A field without the tag of a source is never filled from it.
+// `param` for a route parameter, `query`, `header`, `cookie`, and `json` or
+// `form` for the body. A field without the tag of a source is never filled from it.
 //
 // Bind reads the body whenever the request carries one, that is when it has
 // a Content-Length above zero, or a body of unknown length, whatever the
@@ -114,7 +114,16 @@ func (b *Base) Bind[T any]() (T, error) {
 	if err != nil {
 		return *p, ErrInternalServerError.WithError(err)
 	}
-	if fails = append(fails, more...); fails != nil {
+	fails = append(fails, more...)
+	if planOf(sv.Type(), "cookie").has() {
+		// A T without a cookie field leaves the cookies unparsed.
+		more, err = decodeValues(mapSource(cookieValues(b.req)), sv, "cookie")
+		if err != nil {
+			return *p, ErrInternalServerError.WithError(err)
+		}
+		fails = append(fails, more...)
+	}
+	if fails != nil {
 		return *p, badFields(fails)
 	}
 	return *p, validate(p)
@@ -424,6 +433,38 @@ func (b *Base) BindHeader[T any]() (T, error) {
 	return *p, validate(p)
 }
 
+// BindCookie fills a T from the cookies of the request and validates it,
+// through the `cookie` tag, whose value is the cookie name. The split option
+// and the default tag of [Base.Bind] apply. A name the request carries twice
+// fills a slice with both values, and a scalar with the first. It reports
+// errors as Bind does.
+//
+// A cookie is whatever the client sent: bind a signed or an encrypted one
+// through package cookie instead when its value has to be trusted.
+func (b *Base) BindCookie[T any]() (T, error) {
+	p, sv, err := newTarget[T]()
+	if err != nil {
+		return *p, err
+	}
+	if err := decodeInto(cookieValues(b.req), sv, "cookie"); err != nil {
+		return *p, err
+	}
+	return *p, validate(p)
+}
+
+// cookieValues reports the cookies of r by name, in the order they came.
+func cookieValues(r *http.Request) url.Values {
+	cookies := r.Cookies()
+	if len(cookies) == 0 {
+		return nil
+	}
+	vals := make(url.Values, len(cookies))
+	for _, ck := range cookies {
+		vals[ck.Name] = append(vals[ck.Name], ck.Value)
+	}
+	return vals
+}
+
 // Validator is a bound value that checks itself. Every Bind method calls
 // Validate once the value decoded in full, and never after a field failed to
 // decode. What Validate returns decides the answer:
@@ -542,12 +583,32 @@ func (b *Base) SetBodyLimit(n int64) {
 	if b.req.Body == nil || b.req.Body == http.NoBody {
 		return
 	}
+	d := b.deferrals()
 	if n <= 0 {
-		b.deferrals().bodyLimit = -1
+		d.bodyLimit = -1
 		return
 	}
-	b.deferrals().bodyLimit = n
+	d.bodyLimit = n
+	if d.rawBody == nil || b.req.Body != d.limitedBody {
+		// The first cap, or the body was swapped since, as Decompress does.
+		d.rawBody = b.req.Body
+	}
 	b.req.Body = http.MaxBytesReader(innermostWriter(b.res), b.req.Body, n)
+	d.limitedBody = b.req.Body
+}
+
+// replaceBodyLimit is SetBodyLimit with the earlier caps of SetBodyLimit taken
+// off, so n wins above or below them. A body swapped since, as Decompress
+// does, keeps the caps it carries, and the smaller wins there.
+func (b *Base) replaceBodyLimit(n int64) {
+	if b.req.Body == nil || b.req.Body == http.NoBody {
+		return
+	}
+	if d := b.deferred; d != nil && d.rawBody != nil && b.req.Body == d.limitedBody {
+		b.req.Body = d.rawBody
+		d.limitedBody = nil
+	}
+	b.SetBodyLimit(n)
 }
 
 func (b *Base) bodyLimit() int64 {
@@ -701,7 +762,7 @@ func (b *Base) removeSpilledParts() {
 }
 
 // otherSources are the tags that name a source other than the body.
-var otherSources = [...]string{"query", "param", "header", "form"}
+var otherSources = [...]string{"query", "param", "header", "form", "cookie"}
 
 // ofOtherSource reports a field that another source fills and a body must
 // not: it carries a query, param, header or form tag, and not the tag own of

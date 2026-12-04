@@ -61,6 +61,10 @@ var (
 	// ErrCommitted is what [Sessions.Start] and [Sessions.End] report once the
 	// header of the response went out, since the cookie can no longer change.
 	ErrCommitted = errors.New("session: the response is already committed")
+
+	// ErrNoSession is what [Sessions.Renew] reports for a request that
+	// carries no session, or whose session ended.
+	ErrNoSession = errors.New("session: the request carries no session")
 )
 
 const (
@@ -135,9 +139,16 @@ func HashToken(secret string) []byte {
 // ends the session.
 //
 // Touch, when set, runs after Find on each request that carries a session,
-// to record the last use or to move a rolling expiry forward. It decides
-// itself how often to write, as an UPDATE with "WHERE last_used_at < now() -
-// interval '5 minutes'" does. Its errors stop the request as those of Find do.
+// to record the last use. It decides itself how often to write, as an UPDATE
+// with "WHERE last_used_at < now() - interval '5 minutes'" does. Its errors
+// stop the request as those of Find do.
+//
+// Roll, when set, runs after Touch, to move a rolling expiry forward. It
+// reports the new end of the row when it moved it, and the zero time when it
+// did not; the middleware then sets the cookie again with the secret the
+// request carried, so the browser keeps the cookie as long as the row lives.
+// Like Touch, it decides how often to write. Its errors stop the request as
+// those of Find do. A handler can do the same with [Sessions.Renew].
 //
 // Cookie names the cookie. When it is empty, the cookie is [DefaultHostCookie]
 // over HTTPS and [DefaultCookie] over HTTP, where a browser drops a Secure
@@ -147,11 +158,22 @@ func HashToken(secret string) []byte {
 // own without the prefix, a parent domain can set a cookie of the same name
 // that the browser may send first; serve HTTPS, or keep the parent domain to
 // hosts you trust.
+//
+// LegacyCookie is a temporary aid to move the sessions of an application from
+// an old cookie name to Cookie, such as from "session" to the __Host- name. It
+// is read only when the request carries no cookie of the current name. On a
+// live session the middleware sets the same secret under the current name, for
+// as long as Expires reports or until the browser closes when Expires is nil,
+// and clears the old cookie; on a dead one it clears the old cookie. The old
+// name stays a way in for as long as it is set, so remove it once the longest
+// session that could carry it has expired.
 type Config[S any] struct {
-	Find    func(ctx context.Context, hash []byte) (S, error)
-	Touch   func(ctx context.Context, s S) error
-	Expires func(s S) time.Time
-	Cookie  string
+	Find         func(ctx context.Context, hash []byte) (S, error)
+	Touch        func(ctx context.Context, s S) error
+	Roll         func(ctx context.Context, s S) (time.Time, error)
+	Expires      func(s S) time.Time
+	Cookie       string
+	LegacyCookie string
 }
 
 // Sessions carries the session row of type S for a router whose context type
@@ -164,14 +186,20 @@ type Sessions[C router.Context, S any] struct {
 // New builds a [Sessions] from cfg. Name the context type and let the row type
 // follow from cfg, as in session.New[*Context](cfg).
 //
-// New panics if Find is nil or the Cookie is not a valid cookie name.
+// New panics if Find is nil, if the Cookie or the LegacyCookie is not a valid
+// cookie name, or if the two are the same.
 func New[C router.Context, S any](cfg Config[S]) *Sessions[C, S] {
 	if cfg.Find == nil {
 		panic("session: New needs a Find function")
 	}
-	//nolint:gosec // A cookie with only a name, to check that name.
-	if cfg.Cookie != "" && (&http.Cookie{Name: cfg.Cookie}).Valid() != nil {
-		panic(fmt.Sprintf("session: New cannot name a cookie %q", cfg.Cookie))
+	for _, name := range []string{cfg.Cookie, cfg.LegacyCookie} {
+		//nolint:gosec // A cookie with only a name, to check that name.
+		if name != "" && (&http.Cookie{Name: name}).Valid() != nil {
+			panic(fmt.Sprintf("session: New cannot name a cookie %q", name))
+		}
+	}
+	if cfg.LegacyCookie != "" && cfg.LegacyCookie == cfg.Cookie {
+		panic("session: New got the same name for Cookie and LegacyCookie")
 	}
 	return &Sessions[C, S]{cfg: cfg}
 }
@@ -185,27 +213,64 @@ func (s *Sessions[C, S]) Middleware() router.Middleware[C] {
 		return func(c C) error {
 			router.AddVary(c.Response().Header(), router.HeaderCookie)
 
-			ck, err := c.Request().Cookie(s.cookieName(c))
+			name := s.cookieName(c)
+			ck, err := c.Request().Cookie(name)
+			legacy := false
+			if (err != nil || ck.Value == "") && s.cfg.LegacyCookie != "" && s.cfg.LegacyCookie != name {
+				if old, oerr := c.Request().Cookie(s.cfg.LegacyCookie); oerr == nil && old.Value != "" {
+					ck, err, legacy = old, nil, true
+				}
+			}
 			if err != nil || ck.Value == "" {
 				return next(c)
 			}
+			before := c.Value(ctxKey[S]{})
 			row, err := s.cfg.Find(c, HashToken(ck.Value))
+			if err == nil && c.Value(ctxKey[S]{}) != before {
+				// Find called Start, which set the cookie and the row of the
+				// new session; writing the old ones now would undo it.
+				if legacy {
+					setNamedCookie(c, s.cfg.LegacyCookie, "", -1)
+				}
+				return next(c)
+			}
 			if err == nil && s.cfg.Expires != nil && !time.Now().Before(s.cfg.Expires(row)) {
 				err = ErrNotFound
 			}
 			if errors.Is(err, ErrNotFound) {
-				s.setCookie(c, "", -1)
+				if legacy {
+					setNamedCookie(c, s.cfg.LegacyCookie, "", -1)
+				} else {
+					s.setCookie(c, "", -1)
+				}
 				return next(c)
 			}
 			if err != nil {
 				return stop(err, "find")
+			}
+			if legacy {
+				var maxAge time.Duration
+				if s.cfg.Expires != nil {
+					maxAge = max(time.Until(s.cfg.Expires(row)), time.Second)
+				}
+				s.setCookie(c, ck.Value, maxAge)
+				setNamedCookie(c, s.cfg.LegacyCookie, "", -1)
 			}
 			if s.cfg.Touch != nil {
 				if err := s.cfg.Touch(c, row); err != nil {
 					return stop(err, "touch")
 				}
 			}
-			setRow(c, row)
+			if s.cfg.Roll != nil {
+				until, err := s.cfg.Roll(c, row)
+				if err != nil {
+					return stop(err, "roll")
+				}
+				if maxAge := time.Until(until); !until.IsZero() && maxAge > 0 {
+					s.setCookie(c, ck.Value, max(maxAge, time.Second))
+				}
+			}
+			setRow(c, row, ck.Value)
 			return next(c)
 		}
 	}
@@ -236,16 +301,51 @@ func (s *Sessions[C, S]) Start(c router.Context, t Token, row S, expires time.Ti
 	if c.Response().Committed {
 		return ErrCommitted
 	}
-	var maxAge time.Duration
-	if !expires.IsZero() {
-		if maxAge = time.Until(expires); maxAge <= 0 {
-			return fmt.Errorf("session: Start got the expiry %v, which is not in the future", expires)
-		}
-		maxAge = max(maxAge, time.Second)
+	maxAge, err := cookieAge("Start", expires)
+	if err != nil {
+		return err
 	}
 	s.setCookie(c, t.Secret, maxAge)
-	setRow(c, row)
+	setRow(c, row, t.Secret)
 	return nil
+}
+
+// Renew sets the cookie of the session of the request again, with the same
+// secret, to last until expires, so a rolling session that moved its row
+// forward keeps its cookie too. A zero expires makes a cookie that lasts until
+// the browser closes. The row itself is the application's to update.
+//
+// Renew reports [ErrNoSession] for a request with no session or one that
+// [Sessions.End] ended, [ErrCommitted] once the header went out, and an error
+// for an expires that is not in the future.
+func (s *Sessions[C, S]) Renew(c router.Context, expires time.Time) error {
+	e, ok := c.Value(ctxKey[S]{}).(*entry[S])
+	if !ok || e.ended || e.secret == "" {
+		return ErrNoSession
+	}
+	if c.Response().Committed {
+		return ErrCommitted
+	}
+	maxAge, err := cookieAge("Renew", expires)
+	if err != nil {
+		return err
+	}
+	s.setCookie(c, e.secret, maxAge)
+	return nil
+}
+
+// cookieAge reports the Max-Age of a cookie that lasts until expires: zero,
+// a cookie of the browser session, for a zero expires, and at least a second
+// otherwise.
+func cookieAge(op string, expires time.Time) (time.Duration, error) {
+	if expires.IsZero() {
+		return 0, nil
+	}
+	maxAge := time.Until(expires)
+	if maxAge <= 0 {
+		return 0, fmt.Errorf("session: %s got the expiry %v, which is not in the future", op, expires)
+	}
+	return max(maxAge, time.Second), nil
 }
 
 // End clears the session cookie, when the request carried one or the
@@ -299,7 +399,12 @@ func (s *Sessions[C, S]) hasCookie(c router.Context) bool {
 // setCookie writes the session cookie, in place of one that an earlier call
 // of this request wrote.
 func (s *Sessions[C, S]) setCookie(c router.Context, value string, maxAge time.Duration) {
-	name := s.cookieName(c)
+	setNamedCookie(c, s.cookieName(c), value, maxAge)
+}
+
+// setNamedCookie writes the cookie name, in place of one that an earlier call
+// of this request wrote.
+func setNamedCookie(c router.Context, name, value string, maxAge time.Duration) {
 	// The context of a router always carries its Base.
 	b, _ := router.FromContext(c)
 	h := c.Response().Header()
@@ -321,15 +426,17 @@ func otherCookies(h http.Header, name string) (kept []string, found bool) {
 	return kept, found
 }
 
-// setRow puts row on the request context of c.
-func setRow[S any](c router.Context, row S) {
-	c.SetContext(context.WithValue(c.Request().Context(), ctxKey[S]{}, &entry[S]{row: row}))
+// setRow puts row, and the secret of its cookie, on the request context of c.
+func setRow[S any](c router.Context, row S, secret string) {
+	c.SetContext(context.WithValue(c.Request().Context(), ctxKey[S]{}, &entry[S]{row: row, secret: secret}))
 }
 
-// entry holds the row of a request, and whether End ended it.
+// entry holds the row of a request, the secret of its cookie for Renew, and
+// whether End ended it.
 type entry[S any] struct {
-	row   S
-	ended bool
+	row    S
+	secret string
+	ended  bool
 }
 
 // ctxKey carries the session row of type S. Each row type has a key of its

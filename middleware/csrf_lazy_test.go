@@ -43,12 +43,14 @@ func TestCSRFReadingTheTokenIssuesTheCookieAndVary(t *testing.T) {
 	}
 }
 
-func TestCSRFReadingTheTokenWithACookieSetsNoCookieButVaries(t *testing.T) {
+// Reading the token refreshes the cookie the request carried, with the same
+// token, so an active user's cookie does not lapse CookieMaxAge after issue.
+func TestCSRFReadingTheTokenWithACookieRefreshesItAndVaries(t *testing.T) {
 	r := lazyCSRFRouter()
 	_, cookie := csrfSession(t, r)
 	rec := do(r, withCookie(httptest.NewRequest(http.MethodGet, "/form", nil), cookie))
-	if got := rec.Result().Cookies(); len(got) != 0 {
-		t.Errorf("the answer set %d cookies, want none", len(got))
+	if got := rec.Result().Cookies(); len(got) != 1 || got[0].Value != cookie.Value || got[0].MaxAge <= 0 {
+		t.Errorf("the answer set %v, want the same token again with a lifetime", got)
 	}
 	if got := rec.Header().Values(router.HeaderVary); !containsFold(got, router.HeaderCookie) {
 		t.Errorf("vary = %q, want Cookie", got)

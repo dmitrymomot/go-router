@@ -433,10 +433,10 @@ func (s *Writer) renderError(err error) error {
 	if _, ok := errors.AsType[*router.HTTPError](err); ok {
 		return err
 	}
-	if errors.Is(err, context.Canceled) {
-		return fmt.Errorf("sse: render component: %w", err)
-	}
 	if errors.Is(s.b.Request().Context().Err(), context.Canceled) {
+		if errors.Is(err, context.Canceled) {
+			return fmt.Errorf("sse: render component: %w", err)
+		}
 		return fmt.Errorf("sse: render component: %w", canceledError{err})
 	}
 	return router.ErrInternalServerError.WithError(fmt.Errorf("sse: render component: %w", err))

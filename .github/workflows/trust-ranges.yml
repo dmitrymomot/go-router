@@ -1,0 +1,24 @@
+name: Edge ranges
+
+# Compares the Cloudflare and Fastly ranges compiled into middleware/trust.go
+# with the lists the two publish. A failure names the ranges to add or drop;
+# until they are updated, requests from a new edge range keep the address of
+# the edge.
+on:
+  schedule:
+    - cron: "17 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
+        with:
+          go-version: "1.27.4"
+          cache-dependency-path: go.mod
+      - run: go test -tags liveranges -count=1 -run TestPublishedEdgeRanges ./middleware

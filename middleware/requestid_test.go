@@ -1,6 +1,9 @@
 package middleware_test
 
 import (
+	"bytes"
+	"errors"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -114,5 +117,38 @@ func TestMiddlewareContextKeysLeaveTheApplicationKeysAlone(t *testing.T) {
 	req.Header.Set(router.HeaderXRequestID, "abc-123")
 	if got := do(r, req).Body.String(); got != "abc-123" {
 		t.Errorf("RequestIDFrom = %q after the application set its own request_id, want abc-123", got)
+	}
+}
+
+func TestRequestIDGoesOnTheLoggerOfTheRequest(t *testing.T) {
+	var buf bytes.Buffer
+	r := newRouter()
+	r.Logger(slog.New(slog.NewTextHandler(&buf, nil)))
+	r.Use(middleware.RequestID[*appContext])
+	r.GET("/", func(c *appContext) error {
+		c.Logger().Info("work")
+		return errors.New("boom")
+	})
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	req.Header.Set(router.HeaderXRequestID, "abc-1")
+	do(r, req)
+	if n := strings.Count(buf.String(), "request_id=abc-1"); n != 2 {
+		t.Errorf("log = %q, want request_id on the handler line and the failure line", buf.String())
+	}
+}
+
+func TestRequestIDDisableLogger(t *testing.T) {
+	var buf bytes.Buffer
+	r := newRouter()
+	r.Logger(slog.New(slog.NewTextHandler(&buf, nil)))
+	r.Use(middleware.RequestIDWithConfig(middleware.RequestIDConfig[*appContext]{DisableLogger: true}))
+	r.GET("/", func(c *appContext) error {
+		c.Logger().Info("work")
+		c.SetLogger(nil)
+		return nil
+	})
+	get(r, "/")
+	if strings.Contains(buf.String(), "request_id") {
+		t.Errorf("log = %q, want no request_id", buf.String())
 	}
 }

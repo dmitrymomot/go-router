@@ -1,12 +1,14 @@
 package router
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -632,4 +634,65 @@ func TestTrailingSlash(t *testing.T) {
 			t.Errorf("%s = %q, want %q", target, got, want)
 		}
 	}
+}
+
+func TestAssumeHTTPS(t *testing.T) {
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	if got := SchemeOf(req); got != "http" {
+		t.Fatalf("SchemeOf = %q, want http", got)
+	}
+	req = req.WithContext(AssumeHTTPS(req.Context()))
+	if got := SchemeOf(req); got != "https" {
+		t.Errorf("SchemeOf after AssumeHTTPS = %q, want https", got)
+	}
+}
+
+func TestAddLogAttrsBuildsTheLoggerOnDemand(t *testing.T) {
+	var buf bytes.Buffer
+	b := newBase("/")
+	b.ropts = &routerOpts{logger: slog.New(slog.NewTextHandler(&buf, nil))}
+	b.AddLogAttrs()
+	b.AddLogAttrs(slog.String("a", "1"))
+	b.AddLogAttrs(slog.String("b", "2"))
+	if _, ok := b.store[loggerKey]; ok {
+		t.Fatal("AddLogAttrs built the logger before anything asked for it")
+	}
+	l := b.Logger()
+	if b.Logger() != l {
+		t.Error("the built logger is not kept")
+	}
+	l.Info("x")
+	if !strings.Contains(buf.String(), "a=1 b=2") {
+		t.Errorf("log = %q, want both attributes", buf.String())
+	}
+
+	buf.Reset()
+	b.AddLogAttrs(slog.String("c", "3"))
+	b.SetLogger(nil)
+	b.Logger().Info("y")
+	if strings.Contains(buf.String(), "c=3") || strings.Contains(buf.String(), "a=1") {
+		t.Errorf("log = %q, want SetLogger(nil) to drop the attributes", buf.String())
+	}
+}
+
+// Goroutines of a handler may share Logger, as on a Base with no attributes:
+// building the logger of AddLogAttrs writes nothing the race detector sees.
+func TestLoggerIsSafeFromHandlerGoroutines(t *testing.T) {
+	r := newTestRouter()
+	r.Logger(slog.New(slog.DiscardHandler))
+	r.Use(func(next HandlerFunc[*tctx]) HandlerFunc[*tctx] {
+		return func(c *tctx) error {
+			c.base().AddLogAttrs(slog.String("request_id", "r1"))
+			return next(c)
+		}
+	})
+	r.GET("/", func(c *tctx) error {
+		var wg sync.WaitGroup
+		for range 4 {
+			wg.Go(func() { c.Logger().Info("work") })
+		}
+		wg.Wait()
+		return c.NoContent(http.StatusNoContent)
+	})
+	do(r, http.MethodGet, "/")
 }

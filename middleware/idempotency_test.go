@@ -1336,3 +1336,17 @@ func TestIdempotencyDefaultFingerprintHonoursTheBodyLimit(t *testing.T) {
 		t.Errorf("status = %d, want 413", rec.Code)
 	}
 }
+
+func TestIdempotencyMarksAReplay(t *testing.T) {
+	r := idempotencyRouter(nil, middleware.Idempotency[*appContext](middleware.NewIdempotencyMemoryStore(0)))
+	r.POST("/pay", func(c *appContext) error { return c.String(http.StatusCreated, "paid") })
+
+	first := postKey(r, "/pay", "k", amount("5"))
+	if got := first.Header().Get(middleware.HeaderIdempotentReplayed); got != "" {
+		t.Errorf("the first answer carries %s: %q, want none", middleware.HeaderIdempotentReplayed, got)
+	}
+	replay := postKey(r, "/pay", "k", amount("5"))
+	if got := replay.Header().Get(middleware.HeaderIdempotentReplayed); got != "true" {
+		t.Errorf("the replay carries %s: %q, want true", middleware.HeaderIdempotentReplayed, got)
+	}
+}

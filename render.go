@@ -271,15 +271,17 @@ func putBuf(buf *bytes.Buffer) {
 // through. A failure of a request whose client went away is no fault of the
 // server, so it stays out of a 500 and carries [context.Canceled], even when
 // the component lost the cause, as a loader that formats ctx.Err() with %v
-// does. [StatusOf] then reports 499. Anything else becomes a 500.
+// does. [StatusOf] then reports 499. Anything else becomes a 500, a
+// [context.Canceled] of a live request included: some context the server
+// canceled is no reason to leave the client without an answer.
 func (b *Base) renderError(err error) error {
 	if _, ok := errors.AsType[*HTTPError](err); ok {
 		return err
 	}
-	if errors.Is(err, context.Canceled) {
-		return fmt.Errorf("router: render component: %w", err)
-	}
 	if errors.Is(b.req.Context().Err(), context.Canceled) {
+		if errors.Is(err, context.Canceled) {
+			return fmt.Errorf("router: render component: %w", err)
+		}
 		return fmt.Errorf("router: render component: %w", canceledError{err})
 	}
 	return ErrInternalServerError.WithError(fmt.Errorf("router: render component: %w", err))
@@ -292,12 +294,16 @@ type canceledError struct{ err error }
 func (e canceledError) Error() string   { return e.err.Error() }
 func (e canceledError) Unwrap() []error { return []error{e.err, context.Canceled} }
 
-// ClientGone reports whether err is the failure of a client that went away:
-// err is [context.Canceled], or the context of r is canceled. A deadline, such
-// as the one of the Timeout middleware, does not count: it is the server that
-// gave up.
-func ClientGone(r *http.Request, err error) bool {
-	return errors.Is(err, context.Canceled) || errors.Is(r.Context().Err(), context.Canceled)
+// ClientGone reports whether a failure is that of a client that went away: the
+// context of r is canceled. err does not decide it: an error that is
+// [context.Canceled] on a live request comes from a context the server
+// canceled, such as an errgroup sibling or a pool that closed, and the client
+// still waits for an answer. A deadline, such as the one of the Timeout
+// middleware, does not count either: it is the server that gave up.
+//
+// err is kept for compatibility and is not read.
+func ClientGone(r *http.Request, _ error) bool {
+	return errors.Is(r.Context().Err(), context.Canceled)
 }
 
 // Render renders c into a buffer and writes it as text/html with status. The

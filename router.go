@@ -288,7 +288,7 @@ func (r *Router[C]) install(reg registration[C]) {
 		segs = append(segs, segment{kind: segWildcard, value: mountParam})
 		names = append(names, mountParam)
 	}
-	handler := chain(reg.handler, concatMiddleware(r.scopeMiddleware(), reg.mws))
+	handler := chain(beforeRoute(reg.handler), concatMiddleware(r.scopeMiddleware(), reg.mws))
 	// Read here rather than at registration, so a route that Mount replays
 	// takes the Meta scopes above the mount too.
 	meta := r.scopeMeta()

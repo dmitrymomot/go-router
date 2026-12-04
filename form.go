@@ -312,6 +312,7 @@ const (
 	tagParam
 	tagHeader
 	tagForm
+	tagCookie
 	numTags
 )
 
@@ -325,6 +326,8 @@ func tagIndex(tag string) int {
 		return tagHeader
 	case "form":
 		return tagForm
+	case "cookie":
+		return tagCookie
 	}
 	panic("router: no source tag " + tag)
 }

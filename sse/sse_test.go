@@ -1133,7 +1133,9 @@ func TestSendComponentForAClientThatWentAwayIsNoServerFault(t *testing.T) {
 	}
 }
 
-func TestSendComponentOfACanceledCauseIsNoServerFault(t *testing.T) {
+// A canceled cause on a live stream comes from a context the server canceled,
+// so it is a server fault.
+func TestSendComponentOfACanceledCauseOnALiveStreamIsA500(t *testing.T) {
 	var got error
 	serve(open(func(s *Writer) error {
 		got = s.SendComponent("row", router.ComponentFunc(func(context.Context, io.Writer) error {
@@ -1142,7 +1144,10 @@ func TestSendComponentOfACanceledCauseIsNoServerFault(t *testing.T) {
 		return got
 	}), newReq())
 
-	if status := router.StatusOf(got); status != 499 {
-		t.Errorf("StatusOf(%v) = %d, want 499", got, status)
+	if status := router.StatusOf(got); status != http.StatusInternalServerError {
+		t.Errorf("StatusOf(%v) = %d, want 500", got, status)
+	}
+	if !errors.Is(got, context.Canceled) {
+		t.Errorf("error = %v, want it to keep context.Canceled", got)
 	}
 }

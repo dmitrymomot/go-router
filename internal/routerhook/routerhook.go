@@ -46,4 +46,16 @@ var (
 	// heartbeat of a stream with it. A Base that no router serves never calls
 	// f.
 	OnHandlerDone func(b any, f func())
+
+	// ReplaceBodyLimit caps the body of b, a *router.Base, at n bytes in place
+	// of the caps SetBodyLimit put on it before, above or below them. The
+	// BodyLimit middleware calls it, so the innermost one wins.
+	ReplaceBodyLimit func(b any, n int64)
+
+	// DeferBodyCheck has the router run check just before the route handler
+	// of b, a *router.Base, in place of a check deferred before, so the last
+	// one registered, the innermost, decides. An error stops the request. It
+	// reports false for a Base that no router serves, where the caller checks
+	// at once.
+	DeferBodyCheck func(b any, check func() error) bool
 )

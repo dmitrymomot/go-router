@@ -51,6 +51,9 @@ jobs:
             _examples/restapi/go.mod
             _examples/tenants/go.mod
             _examples/wschat/go.mod
+            contrib/otel/go.sum
+            contrib/prometheus/go.sum
+            contrib/redisstore/go.sum
       - uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3
       # vet, build, gofmt, go fix, and the benchmarks module, which ./... misses.
       - run: just lint
@@ -72,6 +75,9 @@ jobs:
             _examples/restapi/go.mod
             _examples/tenants/go.mod
             _examples/wschat/go.mod
+            contrib/otel/go.sum
+            contrib/prometheus/go.sum
+            contrib/redisstore/go.sum
       - uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3
       # modernize and betteralign compile from source, so they run beside lint.
       - run: just analyze
@@ -92,6 +98,9 @@ jobs:
             _examples/restapi/go.mod
             _examples/tenants/go.mod
             _examples/wschat/go.mod
+            contrib/otel/go.sum
+            contrib/prometheus/go.sum
+            contrib/redisstore/go.sum
       - uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3
       # The recipe compiles the pinned linter with the Go of this job. The action
       # ships a binary built with an older Go, which refuses this module.
@@ -113,6 +122,9 @@ jobs:
             _examples/restapi/go.mod
             _examples/tenants/go.mod
             _examples/wschat/go.mod
+            contrib/otel/go.sum
+            contrib/prometheus/go.sum
+            contrib/redisstore/go.sum
       - uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3
       - run: just test
       - run: just cross
@@ -133,6 +145,9 @@ jobs:
             _examples/restapi/go.mod
             _examples/tenants/go.mod
             _examples/wschat/go.mod
+            contrib/otel/go.sum
+            contrib/prometheus/go.sum
+            contrib/redisstore/go.sum
       - uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3
       - run: just vuln
 
@@ -152,6 +167,9 @@ jobs:
             _examples/restapi/go.mod
             _examples/tenants/go.mod
             _examples/wschat/go.mod
+            contrib/otel/go.sum
+            contrib/prometheus/go.sum
+            contrib/redisstore/go.sum
       - uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3
       # The numbers from a shared runner mean nothing; this proves they still run.
       - run: just bench-ci

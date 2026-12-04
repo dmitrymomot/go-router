@@ -3,6 +3,7 @@ package router
 import (
 	"context"
 	"encoding/json/v2"
+	"io"
 	"log/slog"
 	"mime/multipart"
 	"net"
@@ -10,6 +11,7 @@ import (
 	"net/url"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -169,6 +171,12 @@ type deferredState struct {
 	forms []*multipart.Form
 	// onDone runs once the handler returns; see routerhook.OnHandlerDone.
 	onDone []func()
+	// rawBody is the body before the first SetBodyLimit wrapped it, and
+	// limitedBody the last wrapper, so replaceBodyLimit can take them off.
+	rawBody, limitedBody io.ReadCloser
+	// bodyCheck runs once, just before the route handler; see
+	// routerhook.DeferBodyCheck.
+	bodyCheck func() error
 	// bodyLimit is the cap of SetBodyLimit: 0 leaves the router's, and -1
 	// lifts it.
 	bodyLimit int64
@@ -275,13 +283,80 @@ func (b *Base) mustNotBeAncestorOf(ctx context.Context, what string) {
 	}
 }
 
-// Logger reports the logger of the router, or [slog.Default] when the router
-// has none.
+// Logger reports the logger of the request that [Base.SetLogger] set, or else
+// the logger of the router, or [slog.Default] when the router has none.
 func (b *Base) Logger() *slog.Logger {
-	if l := b.opts().logger; l != nil {
-		return l
+	l, ok := b.store[loggerKey].(*slog.Logger)
+	if !ok {
+		l = b.opts().logger
+		if l == nil {
+			l = slog.Default()
+		}
 	}
-	return slog.Default()
+	if lz, ok := b.store[logAttrsKey].(*lazyLogger); ok {
+		// Logger only reads the store, so handler goroutines may share it.
+		lz.once.Do(func() { lz.l = l.With(attrsToAny(lz.attrs)...) })
+		return lz.l
+	}
+	return l
+}
+
+// lazyLogger holds the attributes of AddLogAttrs and the logger built from
+// them on the first call of Logger.
+type lazyLogger struct {
+	l     *slog.Logger
+	attrs []slog.Attr
+	once  sync.Once
+}
+
+// AddLogAttrs adds attributes to the logger that [Base.Logger] reports for the
+// rest of the request. The logger is built only when something asks for it,
+// so a request that logs nothing pays for no logger; it is how a middleware
+// puts the request id on every line the request logs. Like [Base.Set], it is
+// for the middleware before the handler, not for goroutines of the handler.
+func (b *Base) AddLogAttrs(attrs ...slog.Attr) {
+	if len(attrs) == 0 {
+		return
+	}
+	if lz, ok := b.store[logAttrsKey].(*lazyLogger); ok {
+		attrs = append(slices.Clip(lz.attrs), attrs...)
+	}
+	b.Set(logAttrsKey, &lazyLogger{attrs: attrs})
+}
+
+func attrsToAny(attrs []slog.Attr) []any {
+	args := make([]any, len(attrs))
+	for i, a := range attrs {
+		args[i] = a
+	}
+	return args
+}
+
+// loggerKey is the key of the store under which SetLogger keeps the logger of
+// the request, and logAttrsKey the one of the attributes AddLogAttrs holds
+// until the logger is built.
+const (
+	loggerKey   = "router.logger"
+	logAttrsKey = "router.logattrs"
+)
+
+// SetLogger makes l the logger that [Base.Logger] reports for the rest of the
+// request, and that the router logs a failure of the request with. A
+// middleware uses it to add attributes, such as the request id, to every
+// line the request logs:
+//
+//	b.SetLogger(b.Logger().With(slog.String("request_id", id)))
+//
+// A nil l restores the logger of the router. Either way it drops the
+// attributes that [Base.AddLogAttrs] added and no logger carries yet, so
+// build l from Logger to keep them.
+func (b *Base) SetLogger(l *slog.Logger) {
+	delete(b.store, logAttrsKey)
+	if l == nil {
+		delete(b.store, loggerKey)
+		return
+	}
+	b.Set(loggerKey, l)
 }
 
 // Response reports the response writer, which records the status and the
@@ -420,8 +495,9 @@ func (b *Base) ClientIP() string {
 // Scheme reports "https" or "http". See [SchemeOf].
 func (b *Base) Scheme() string { return SchemeOf(b.req) }
 
-// SchemeOf reports "https" when the connection is TLS or when
-// X-Forwarded-Proto names https, and "http" otherwise.
+// SchemeOf reports "https" when the connection is TLS, when the context of r
+// went through [AssumeHTTPS], or when X-Forwarded-Proto names https, and
+// "http" otherwise.
 //
 // The header counts whoever sent it. The RealIP middleware in front by default
 // keeps only a trusted proxy's header, reduced to one value.
@@ -429,7 +505,7 @@ func (b *Base) Scheme() string { return SchemeOf(b.req) }
 // sets the scheme by sending X-Forwarded-Proto itself, and Secure (HSTS) and
 // CSRF (the Secure flag and the __Host- prefix of its cookie) trust that.
 func SchemeOf(r *http.Request) string {
-	if r.TLS != nil {
+	if r.TLS != nil || r.Context().Value(assumeHTTPSKey{}) != nil {
 		return "https"
 	}
 	proto, _, _ := strings.Cut(r.Header.Get(HeaderXForwardedProto), ",")
@@ -438,6 +514,18 @@ func SchemeOf(r *http.Request) string {
 	}
 	return "http"
 }
+
+// AssumeHTTPS marks ctx so that [SchemeOf] reports "https" for a request that
+// carries it, whatever the connection and the headers say. An application that
+// only ever serves HTTPS, behind a proxy that ends TLS, uses it so that the
+// Secure flag and the __Host- prefix of the session and CSRF cookies, and
+// HSTS, do not hinge on the proxy configuration of RealIP. The AssumeHTTPS
+// middleware applies it to every request.
+func AssumeHTTPS(ctx context.Context) context.Context {
+	return context.WithValue(ctx, assumeHTTPSKey{}, struct{}{})
+}
+
+type assumeHTTPSKey struct{}
 
 // UserAgent reports the User-Agent header.
 func (b *Base) UserAgent() string { return b.req.UserAgent() }

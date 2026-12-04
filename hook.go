@@ -23,6 +23,15 @@ func init() {
 	}
 	routerhook.InnermostWriter = innermostWriter
 	routerhook.RemoveSpilledParts = func(b any) { b.(*Base).removeSpilledParts() }
+	routerhook.ReplaceBodyLimit = func(b any, n int64) { b.(*Base).replaceBodyLimit(n) }
+	routerhook.DeferBodyCheck = func(b any, check func() error) bool {
+		base := b.(*Base)
+		if base.ropts == nil {
+			return false
+		}
+		base.deferrals().bodyCheck = check
+		return true
+	}
 	routerhook.OnHandlerDone = func(b any, f func()) {
 		d := b.(*Base).deferrals()
 		d.onDone = append(d.onDone, f)

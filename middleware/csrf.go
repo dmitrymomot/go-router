@@ -4,6 +4,7 @@ import (
 	"crypto/rand"
 	"crypto/subtle"
 	"encoding/base64"
+	"errors"
 	"net/http"
 	"slices"
 	"strings"
@@ -132,9 +133,11 @@ func CSRFWithConfig[C router.Context](cfg CSRFConfig[C]) router.Middleware[C] {
 		cfg.AllowSecFetchSite = secFetchSite[C](trusted, cfg.CookieName)
 	}
 	cookie := &csrfCookie{
-		path:     cfg.CookiePath,
-		domain:   cfg.CookieDomain,
-		maxAge:   int(cfg.CookieMaxAge.Seconds()),
+		path:   cfg.CookiePath,
+		domain: cfg.CookieDomain,
+		// A sub-second lifetime rounds up: a Max-Age of 0 would make a
+		// cookie of the browser session.
+		maxAge:   int((cfg.CookieMaxAge + time.Second - 1) / time.Second),
 		httpOnly: cfg.CookieHTTPOnly,
 		sameSite: cfg.CookieSameSite,
 	}
@@ -165,6 +168,15 @@ func CSRFWithConfig[C router.Context](cfg CSRFConfig[C]) router.Middleware[C] {
 				return err
 			}
 			if !allowed && !csrfTokenMatches(c, cfg.Sources, token) {
+				// A form over the body limit has no readable token; answer
+				// the 413 the limit calls for, not a 403.
+				if b, ok := router.FromContext(c); ok {
+					if _, ferr := b.FormValues(); ferr != nil {
+						if _, big := errors.AsType[*http.MaxBytesError](ferr); big {
+							return ferr
+						}
+					}
+				}
 				return errInvalidCSRFToken
 			}
 			return next(c)
@@ -174,7 +186,8 @@ func CSRFWithConfig[C router.Context](cfg CSRFConfig[C]) router.Middleware[C] {
 
 // CSRFTokenFrom reports the token of the request for a template to render into
 // a hidden form field, or "" when [CSRF] did not run. The first call issues the
-// cookie and adds Cookie to Vary, so call it before the handler writes the
+// cookie, or sets the cookie the request carried again so its lifetime starts
+// over, and adds Cookie to Vary, so call it before the handler writes the
 // answer: a cookie set after that never reaches the client.
 //
 // Each call returns a new string, the token under a random mask, so that the
@@ -187,7 +200,7 @@ func CSRFTokenFrom(c router.Context) string {
 	if !ok {
 		return ""
 	}
-	return maskCSRFToken(s.token())
+	return maskCSRFToken(s.tokenRefreshed())
 }
 
 // csrfCookie holds the attributes of the cookie that carries the token.
@@ -207,7 +220,19 @@ type csrfState struct {
 	name   string
 	cookie *csrfCookie
 	secure bool
+	set    bool
 	value  string
+}
+
+// tokenRefreshed is token, and sets the cookie again when the request carried
+// one, so its lifetime starts over while the user keeps loading forms; without
+// it the cookie of an active user lapses CookieMaxAge after it was issued.
+func (s *csrfState) tokenRefreshed() string {
+	token := s.token()
+	if !s.set {
+		s.setCookie()
+	}
+	return token
 }
 
 // token reports the bare token of the request. On the first call it adds Cookie
@@ -220,18 +245,23 @@ func (s *csrfState) token() string {
 	s.value = csrfCookieToken(s.req, s.name)
 	if s.value == "" {
 		s.value = newCSRFToken()
-		http.SetCookie(s.res, &http.Cookie{
-			Name:     s.name,
-			Value:    s.value,
-			Path:     s.cookie.path,
-			Domain:   s.cookie.domain,
-			MaxAge:   s.cookie.maxAge,
-			Secure:   s.secure,
-			HttpOnly: s.cookie.httpOnly,
-			SameSite: s.cookie.sameSite,
-		})
+		s.setCookie()
 	}
 	return s.value
+}
+
+func (s *csrfState) setCookie() {
+	s.set = true
+	http.SetCookie(s.res, &http.Cookie{
+		Name:     s.name,
+		Value:    s.value,
+		Path:     s.cookie.path,
+		Domain:   s.cookie.domain,
+		MaxAge:   s.cookie.maxAge,
+		Secure:   s.secure,
+		HttpOnly: s.cookie.httpOnly,
+		SameSite: s.cookie.sameSite,
+	})
 }
 
 // csrfMaskedLength is the length of a masked token: the pad and the masked

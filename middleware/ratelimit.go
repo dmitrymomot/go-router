@@ -29,6 +29,32 @@ type RateLimitStore interface {
 	Allow(c router.Context, id string) (bool, time.Duration, error)
 }
 
+// RateLimitQuotaStore is a [RateLimitStore] that can also charge a request
+// more than one unit and report the quota of the client, which lets
+// [RateLimit] weigh an expensive route with RateLimitConfig.Cost and send the
+// RateLimit and RateLimit-Policy headers. The memory store implements it.
+type RateLimitQuotaStore interface {
+	RateLimitStore
+	// AllowN charges cost units to id, and reports whether the request passes
+	// and the quota as it stands after the charge.
+	AllowN(c router.Context, id string, cost int) (RateLimitQuota, error)
+}
+
+// RateLimitQuota is the answer of [RateLimitQuotaStore.AllowN].
+//
+// Limit is how many units the client may spend in Window, the burst of a
+// token bucket and the time it takes to refill. Remaining is what is left
+// after this request, and Reset how long until the quota is whole again.
+// RetryAfter is how long a refused client has to wait.
+type RateLimitQuota struct {
+	Window     time.Duration
+	Reset      time.Duration
+	RetryAfter time.Duration
+	Limit      int
+	Remaining  int
+	Allowed    bool
+}
+
 // RateLimitConfig configures [RateLimitWithConfig].
 //
 // Store is required. Client says who the client is, and a nil one takes the
@@ -44,11 +70,24 @@ type RateLimitStore interface {
 // report it in place of the request, or nil to say that OnReject wrote the
 // answer itself; either way the request goes no further. A nil OnReject
 // reports err.
+//
+// Cost, when set, is how many units a request spends, so an expensive route
+// counts for more; a cost under one counts as one. It needs a Store that is a
+// [RateLimitQuotaStore].
+//
+// Headers sends the quota on every answer, passed or refused, in the RateLimit
+// and RateLimit-Policy headers of the IETF draft
+// (draft-ietf-httpapi-ratelimit-headers): RateLimit-Policy: "default";q=10;w=5
+// and RateLimit: "default";r=7;t=2. Policy names the policy in them, "default"
+// when empty. It needs a Store that is a [RateLimitQuotaStore].
 type RateLimitConfig[C router.Context] struct {
 	Skip     func(c C) bool
 	Store    RateLimitStore
 	Client   func(c C) string
 	OnReject func(c C, err error) error
+	Cost     func(c C) int
+	Policy   string
+	Headers  bool
 }
 
 // RateLimitError is the cause of the 429 of [RateLimit]: the client the store
@@ -97,11 +136,17 @@ func RateLimit[C router.Context](store RateLimitStore) router.Middleware[C] {
 
 // RateLimitWithConfig is [RateLimit] with a configuration.
 //
-// RateLimitWithConfig panics on a nil Store.
+// RateLimitWithConfig panics on a nil Store, and on Cost or Headers with a
+// Store that is not a [RateLimitQuotaStore].
 func RateLimitWithConfig[C router.Context](cfg RateLimitConfig[C]) router.Middleware[C] {
 	if cfg.Store == nil {
 		panic("middleware: RateLimitWithConfig needs a Store")
 	}
+	quotaStore, isQuota := cfg.Store.(RateLimitQuotaStore)
+	if (cfg.Cost != nil || cfg.Headers) && !isQuota {
+		panic("middleware: RateLimitConfig sets Cost or Headers with a Store that is not a RateLimitQuotaStore")
+	}
+	policy := strconv.Quote(cmp.Or(cfg.Policy, "default"))
 	if cfg.Client == nil {
 		cfg.Client = func(c C) string { return clientNetwork(c) }
 	}
@@ -113,7 +158,25 @@ func RateLimitWithConfig[C router.Context](cfg RateLimitConfig[C]) router.Middle
 			}
 
 			id := cfg.Client(c)
-			allowed, retryAfter, err := cfg.Store.Allow(c, id)
+			var (
+				allowed    bool
+				retryAfter time.Duration
+				err        error
+			)
+			if cfg.Cost != nil || cfg.Headers {
+				cost := 1
+				if cfg.Cost != nil {
+					cost = max(cfg.Cost(c), 1)
+				}
+				var q RateLimitQuota
+				q, err = quotaStore.AllowN(c, id, cost)
+				allowed, retryAfter = q.Allowed, q.RetryAfter
+				if err == nil && cfg.Headers {
+					setQuotaHeaders(c.Response(), policy, q)
+				}
+			} else {
+				allowed, retryAfter, err = cfg.Store.Allow(c, id)
+			}
 			if err != nil {
 				return router.ErrInternalServerError.WithError(
 					fmt.Errorf("middleware: rate limit store: %w", err))
@@ -129,6 +192,25 @@ func RateLimitWithConfig[C router.Context](cfg RateLimitConfig[C]) router.Middle
 			return next(c)
 		}
 	}
+}
+
+// setQuotaHeaders sets RateLimit-Policy and RateLimit, with the times in
+// whole seconds, rounded up.
+func setQuotaHeaders(res *router.Response, policy string, q RateLimitQuota) {
+	h := res.Header()
+	h.Set("RateLimit-Policy", policy+";q="+strconv.Itoa(q.Limit)+";w="+strconv.FormatInt(ceilSeconds(q.Window), 10))
+	h.Set("RateLimit", policy+";r="+strconv.Itoa(max(q.Remaining, 0))+";t="+strconv.FormatInt(ceilSeconds(q.Reset), 10))
+}
+
+func ceilSeconds(d time.Duration) int64 {
+	if d <= 0 {
+		return 0
+	}
+	seconds := d / time.Second
+	if d%time.Second != 0 {
+		seconds++
+	}
+	return int64(seconds)
 }
 
 // setRetryAfter sets Retry-After to wait, rounded up to whole seconds, when
@@ -239,7 +321,14 @@ type memoryStore struct {
 	maxEntries int
 }
 
-func (s *memoryStore) Allow(_ router.Context, id string) (bool, time.Duration, error) {
+func (s *memoryStore) Allow(c router.Context, id string) (bool, time.Duration, error) {
+	q, err := s.AllowN(c, id, 1)
+	return q.Allowed, q.RetryAfter, err
+}
+
+// AllowN charges cost tokens. A refused request spends none.
+func (s *memoryStore) AllowN(_ router.Context, id string, cost int) (RateLimitQuota, error) {
+	need := float64(max(cost, 1))
 	shard := s.shard(id)
 	shard.mu.Lock()
 	now := time.Now()
@@ -262,12 +351,24 @@ func (s *memoryStore) Allow(_ router.Context, id string) (bool, time.Duration, e
 	}
 	b.seen = now
 
-	allowed := b.tokens >= 1
+	allowed := b.tokens >= need
 	var wait time.Duration
 	if allowed {
-		b.tokens--
+		b.tokens -= need
+	} else if need <= s.burst {
+		wait = tokenDuration(need-b.tokens, s.rate)
 	} else {
-		wait = tokenDuration(1-b.tokens, s.rate)
+		// More than the bucket holds: it never passes. The wait is the
+		// window, so the client still gets a Retry-After and backs off.
+		wait = tokenDuration(s.burst, s.rate)
+	}
+	q := RateLimitQuota{
+		Allowed:    allowed,
+		RetryAfter: wait,
+		Limit:      int(s.burst),
+		Remaining:  int(b.tokens),
+		Window:     tokenDuration(s.burst, s.rate),
+		Reset:      tokenDuration(s.burst-b.tokens, s.rate),
 	}
 	s.schedule(shard, b, now)
 	other := s.sweepTarget(shard)
@@ -279,7 +380,7 @@ func (s *memoryStore) Allow(_ router.Context, id string) (bool, time.Duration, e
 		other.cleanup(now)
 		other.mu.Unlock()
 	}
-	return allowed, wait, nil
+	return q, nil
 }
 
 // sweepTarget reports the shard that this call of shard sweeps, or nil. It

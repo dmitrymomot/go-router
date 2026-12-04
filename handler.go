@@ -23,6 +23,21 @@ func chain[C Context](h HandlerFunc[C], mws []Middleware[C]) HandlerFunc[C] {
 	return h
 }
 
+// beforeRoute runs the check that the innermost BodyLimit deferred, after
+// every middleware of the route and before its handler.
+func beforeRoute[C Context](h HandlerFunc[C]) HandlerFunc[C] {
+	return func(c C) error {
+		if d := c.base().deferred; d != nil && d.bodyCheck != nil {
+			check := d.bodyCheck
+			d.bodyCheck = nil
+			if err := check(); err != nil {
+				return err
+			}
+		}
+		return h(c)
+	}
+}
+
 // withRouteMeta publishes rec, the route with its Meta values, before the chain
 // of the route runs. init resets the field on every request, so a pooled
 // context needs no cleanup.

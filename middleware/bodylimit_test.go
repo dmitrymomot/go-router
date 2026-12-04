@@ -201,16 +201,46 @@ func TestBodyLimitRaisesTheCapForAnUpload(t *testing.T) {
 	}
 }
 
-func TestBodyLimitStackedTheSmallerWins(t *testing.T) {
+// The inner BodyLimit wins, above or below the outer one, so a global default
+// can be raised on one route. Before, the smaller won and the outer refused a
+// long Content-Length before the inner one ran.
+func TestBodyLimitStackedTheInnerWins(t *testing.T) {
 	r := newRouter()
 	r.Use(middleware.BodyLimit[*appContext](16))
 	r.With(middleware.BodyLimit[*appContext](1<<10)).POST("/bind", bindHandler)
+	r.With(middleware.BodyLimit[*appContext](8<<10), middleware.BodyLimit[*appContext](32)).POST("/small", bindHandler)
+	r.POST("/default", bindHandler)
 
-	for _, cl := range []int64{0, -1} {
+	for _, cl := range []int64{0, -1, 100} {
 		rec := do(r, bodyLimitPost("/bind", jsonOfLength(100), cl))
-		if rec.Code != http.StatusRequestEntityTooLarge {
-			t.Errorf("Content-Length %d: status = %d, want 413", cl, rec.Code)
+		if rec.Code != http.StatusOK || rec.Body.String() != "92" {
+			t.Errorf("raised, Content-Length %d: %d %q, want 200", cl, rec.Code, rec.Body.String())
 		}
+		for _, target := range []string{"/small", "/default"} {
+			rec := do(r, bodyLimitPost(target, jsonOfLength(100), cl))
+			if rec.Code != http.StatusRequestEntityTooLarge {
+				t.Errorf("%s, Content-Length %d: status = %d, want 413", target, cl, rec.Code)
+			}
+		}
+	}
+	// A Content-Length over the inner cap is refused before the handler runs.
+	if rec := do(r, bodyLimitPost("/bind", jsonOfLength(100), 2<<10)); rec.Code != http.StatusRequestEntityTooLarge ||
+		!strings.Contains(rec.Body.String(), "1024") {
+		t.Errorf("a long Content-Length got %d %q, want 413 naming 1024", rec.Code, rec.Body.String())
+	}
+}
+
+// A cap the handler sets itself still stacks under the BodyLimit.
+func TestBodyLimitKeepsASmallerCapOfTheHandler(t *testing.T) {
+	r := newRouter()
+	r.Use(middleware.BodyLimit[*appContext](1 << 10))
+	r.POST("/bind", func(c *appContext) error {
+		c.SetBodyLimit(16)
+		c.SetBodyLimit(1 << 20)
+		return bindHandler(c)
+	})
+	if rec := do(r, bodyLimitPost("/bind", jsonOfLength(100), 0)); rec.Code != http.StatusRequestEntityTooLarge {
+		t.Errorf("status = %d, want 413", rec.Code)
 	}
 }
 

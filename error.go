@@ -569,18 +569,37 @@ func answerError[C Context](c C, err error, h ErrorHandlerFunc[C]) {
 	// recurse. A pooled router lowers it again on release.
 	b.errorHandled = true
 	committedBefore := b.res.Committed
-	he, isHTTP := httpErrorOf(err)
-	// A sentinel such as ErrNotFound, returned as it stands, wraps nothing and
-	// so cannot be context.Canceled; the check skips the walk for a 404.
-	bare := isHTTP && he.Err == nil && error(he) == err
 	// No one reads an answer to a client that went away, and an error handler
-	// that renders would fail on the canceled context.
-	gone := errors.Is(b.req.Context().Err(), context.Canceled) ||
-		(!bare && errors.Is(err, context.Canceled))
+	// that renders would fail on the canceled context. Only the context of the
+	// request says the client left: an error that is context.Canceled on a
+	// live request is a sub-context the server canceled, such as an errgroup
+	// sibling or a pool that closed, and the client still waits for an answer.
+	gone := errors.Is(b.req.Context().Err(), context.Canceled)
+	if !gone {
+		err = liveCanceled(err)
+	}
+	he, isHTTP := httpErrorOf(err)
 	if !committedBefore && !gone {
 		runErrorHandler(c, err, h)
 	}
 	logFailure(b, err, he, isHTTP, committedBefore, gone)
+}
+
+// liveCanceled makes err a 500 when it is [context.Canceled] with nothing in
+// it that names a status: on a live request, [StatusOf] would report 499 and
+// the error handler would answer the waiting client with it. An [HTTPError] or
+// a [StatusCoder] keeps its status.
+func liveCanceled(err error) error {
+	if StatusOf(err) != statusClientClosedRequest {
+		return err
+	}
+	if _, ok := httpErrorOf(err); ok {
+		return err
+	}
+	if sc, ok := errors.AsType[StatusCoder](err); ok && sc.StatusCode() != 0 {
+		return err
+	}
+	return ErrInternalServerError.WithError(err)
 }
 
 // runErrorHandler runs h and answers a bare 500 when h fails before it wrote
