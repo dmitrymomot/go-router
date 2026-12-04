@@ -4,6 +4,7 @@ import (
 	"crypto/rand"
 	"crypto/subtle"
 	"encoding/base64"
+	"errors"
 	"net/http"
 	"slices"
 	"strings"
@@ -167,6 +168,15 @@ func CSRFWithConfig[C router.Context](cfg CSRFConfig[C]) router.Middleware[C] {
 				return err
 			}
 			if !allowed && !csrfTokenMatches(c, cfg.Sources, token) {
+				// A form over the body limit has no readable token; answer
+				// the 413 the limit calls for, not a 403.
+				if b, ok := router.FromContext(c); ok {
+					if _, ferr := b.FormValues(); ferr != nil {
+						if _, big := errors.AsType[*http.MaxBytesError](ferr); big {
+							return ferr
+						}
+					}
+				}
 				return errInvalidCSRFToken
 			}
 			return next(c)
