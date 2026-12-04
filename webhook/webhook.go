@@ -35,6 +35,12 @@
 // of browsers; the address of a sender changes between retries. A repeat of
 // an event that succeeded gets the stored answer again, and one of an event
 // that failed runs again, as the sender expects.
+//
+// This stops a replay only where the signature covers the id: the Stripe id
+// is in the signed body, and Standard signs webhook-id. GitHub, and an [HMAC]
+// with IDHeader, sign the body alone, so whoever captured a delivery can send
+// it again under a new id. There it stops the retries of the sender, not a
+// replay; deduplicate on an id inside the body where one exists.
 package webhook
 
 import (
@@ -200,7 +206,9 @@ const (
 // TimestampHeader names the header of the signing time in Unix seconds;
 // Tolerance bounds how far it may be from now, [DefaultTolerance] when zero.
 // Secrets are tried in order. IDHeader, when set, names the header of the
-// event id, which [EventID] then reports.
+// event id, which [EventID] then reports. The signature does not cover that
+// header unless the sender signs it some other way, so an id from it tells
+// retries apart, not replays.
 type HMAC struct {
 	IDHeader        string
 	Header          string
@@ -256,8 +264,9 @@ func (s HMAC) Verify(h http.Header, body []byte, now time.Time) error {
 
 // GitHub verifies the X-Hub-Signature-256 header of GitHub, an HMAC-SHA256 of
 // the body in hex after "sha256=". GitHub signs no timestamp, so a delivery
-// can be replayed at any time; the event id is X-GitHub-Delivery, so
-// deduplicate on it as the package doc shows.
+// can be replayed at any time. The event id is X-GitHub-Delivery, which the
+// signature does not cover: deduplicating on it stops the redeliveries of
+// GitHub, but not a replay by whoever captured a delivery and changes it.
 //
 // GitHub panics without a secret.
 func GitHub(secrets ...string) Verifier {
