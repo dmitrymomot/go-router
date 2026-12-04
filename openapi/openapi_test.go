@@ -3,6 +3,7 @@ package openapi_test
 import (
 	"encoding/json"
 	"net/http"
+	"net/netip"
 	"strings"
 	"testing"
 	"time"
@@ -66,7 +67,8 @@ func newAPI() *router.Router[*appContext] {
 	r.Meta(openapi.Operation{Request: []string{}}).PUT("/tags", noop)
 	r.GET("/users/{id:int}/files/{key:uuid}/{slug:slug}/{rest...}", noop)
 	r.GET("/re/{code:[a-z]{2}}", noop)
-	r.Any("/any", noop)
+	r.Meta(&openapi.Operation{Summary: "any"}).Any("/any", noop)
+	r.Any("/undocumented-any", noop)
 	return r
 }
 
@@ -163,6 +165,7 @@ func TestGenerate(t *testing.T) {
 	if strings.Contains(string(required), "manager") || strings.Contains(string(required), "tags") || !strings.Contains(string(required), "name") {
 		t.Errorf("required = %s", required)
 	}
+	_ = User{}.secret
 	if strings.Contains(string(userJSON), "secret") {
 		t.Error("an unexported field is in the schema")
 	}
@@ -187,6 +190,9 @@ func TestGenerate(t *testing.T) {
 			t.Errorf("Any is missing %s", m)
 		}
 	}
+	if at(doc, "paths", "/undocumented-any") != nil {
+		t.Error("an undocumented route of every method is listed")
+	}
 	if at(doc, "servers") == nil || at(doc, "components", "securitySchemes", "bearer") == nil {
 		t.Error("servers or security schemes are missing")
 	}
@@ -195,7 +201,7 @@ func TestGenerate(t *testing.T) {
 func TestOnlyDocumentedAndSkip(t *testing.T) {
 	doc := gen(t, openapi.Options{OnlyDocumented: true, Skip: func(r router.Route) bool { return r.Pattern == "/login" }})
 	paths := doc["paths"].(map[string]any)
-	if paths["/any"] != nil || paths["/login"] != nil || paths["/tags"] == nil {
+	if paths["/undocumented-any"] != nil || paths["/any"] == nil || paths["/login"] != nil || paths["/tags"] == nil {
 		t.Errorf("paths = %v", paths)
 	}
 }
@@ -212,4 +218,125 @@ func TestHandler(t *testing.T) {
 		}
 	}()
 	openapi.Handler[*appContext](openapi.Document{"bad": make(chan int)})
+}
+
+type Item struct {
+	Name string `json:"name"`
+}
+
+type Page[T any] struct {
+	Items []T    `json:"items"`
+	Next  string `json:"next,omitempty"`
+}
+
+type UUID [16]byte
+
+func (u UUID) MarshalText() ([]byte, error) {
+	return []byte("00000000-0000-0000-0000-000000000000"), nil
+}
+
+type Meta struct {
+	Created time.Time `json:"created"`
+}
+
+type Thing struct {
+	Meta  `json:",omitzero"`
+	ID    UUID            `json:"id"`
+	Addr  netip.Addr      `json:"addr"`
+	Raw   json.RawMessage `json:"raw"`
+	Inner Meta            `json:"inner"`
+}
+
+type GetThing struct {
+	ID     UUID   `param:"id"`
+	Ghost  string `param:"ghost"`
+	Filter string `form:"filter"`
+}
+
+// The cases of the deep review: generic names, self-encoding types, an
+// embedded struct with an unnamed tag, a param the path lacks, a form on GET,
+// and the same route on two hosts.
+func TestSchemasOfTrickyTypes(t *testing.T) {
+	r := router.New(func(http.ResponseWriter, *http.Request) *appContext { return new(appContext) })
+	noop := func(*appContext) error { return nil }
+	r.Meta(openapi.Operation{Request: GetThing{}, Response: Page[Thing]{}}).GET("/things/{id:uuid}", noop)
+	r.Host("a.example.com", func(h *router.Router[*appContext]) {
+		h.Meta(openapi.Operation{Summary: "a"}).GET("/same", noop)
+	})
+	r.Host("b.example.com", func(h *router.Router[*appContext]) {
+		h.Meta(openapi.Operation{Summary: "b"}).GET("/same", noop)
+	})
+
+	doc := openapi.Generate(r.Routes(), openapi.Info{Title: "T", Version: "1"})
+	b, _ := json.Marshal(doc)
+	var out map[string]any
+	_ = json.Unmarshal(b, &out)
+
+	schemas := at(out, "components", "schemas").(map[string]any)
+	for name := range schemas {
+		for _, c := range name {
+			if c != '_' && c != '-' && c != '.' && (c < '0' || c > '9') && (c < 'a' || c > 'z') && (c < 'A' || c > 'Z') {
+				t.Errorf("component name %q is not valid", name)
+				break
+			}
+		}
+	}
+	if schemas["Page_Thing"] == nil {
+		t.Errorf("schemas = %v, want Page_Thing", schemas)
+	}
+	thing, _ := json.Marshal(schemas["Thing"])
+	for _, want := range []string{
+		`"id":{"format":"uuid","type":"string"}`, `"addr":{"type":"string"}`, `"raw":{}`,
+		`"created":{"format":"date-time","type":"string"}`, `"inner":{"$ref":"#/components/schemas/Meta"}`,
+	} {
+		if !strings.Contains(string(thing), want) {
+			t.Errorf("Thing = %s, want %s", thing, want)
+		}
+	}
+	if strings.Contains(string(thing), `"Meta"`) {
+		t.Errorf("Thing = %s, want Meta flattened", thing)
+	}
+
+	get := at(out, "paths", "/things/{id}", "get").(map[string]any)
+	params, _ := json.Marshal(get["parameters"])
+	if !strings.Contains(string(params), `"format":"uuid"`) || strings.Contains(string(params), "ghost") {
+		t.Errorf("parameters = %s, want the uuid class and no ghost", params)
+	}
+	if get["requestBody"] != nil {
+		t.Errorf("a GET has a body: %v", get["requestBody"])
+	}
+	if at(out, "paths", "/same", "get", "summary") != "a" {
+		t.Errorf("/same = %v, want the first host", at(out, "paths", "/same"))
+	}
+	only := openapi.GenerateWithOptions(r.Routes(), openapi.Info{}, openapi.Options{Host: "b.example.com"})
+	if s := only["paths"].(map[string]map[string]any)["/same"]["get"].(map[string]any)["summary"]; s != "b" {
+		t.Errorf("Host b: summary = %v", s)
+	}
+}
+
+func TestUUIDByName(t *testing.T) {
+	type UUID [16]byte // a uuid type that does not encode itself, as some do
+	type T struct {
+		ID UUID `json:"id"`
+	}
+	r := router.New(func(http.ResponseWriter, *http.Request) *appContext { return new(appContext) })
+	r.Meta(openapi.Operation{Response: T{}}).GET("/", func(*appContext) error { return nil })
+	b, _ := json.Marshal(openapi.Generate(r.Routes(), openapi.Info{}))
+	if !strings.Contains(string(b), `"id":{"format":"uuid","type":"string"}`) {
+		t.Errorf("doc = %s", b)
+	}
+}
+
+type Tree map[string]Tree
+
+func TestRecursiveNamedMap(t *testing.T) {
+	type T struct {
+		Root Tree `json:"root"`
+	}
+	r := router.New(func(http.ResponseWriter, *http.Request) *appContext { return new(appContext) })
+	r.Meta(openapi.Operation{Response: T{}}).GET("/", func(*appContext) error { return nil })
+	b, _ := json.Marshal(openapi.Generate(r.Routes(), openapi.Info{}))
+	if !strings.Contains(string(b), `"root":{"additionalProperties":{},"type":"object"}`) {
+		t.Errorf("doc = %s", b)
+	}
 }
