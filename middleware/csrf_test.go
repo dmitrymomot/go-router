@@ -117,8 +117,16 @@ func TestCSRFKeepsTheTokenOfTheCookie(t *testing.T) {
 	if got := unmaskToken(t, rec.Body.String()); got != cookie.Value {
 		t.Errorf("token = %q, want the one that the cookie carries", got)
 	}
-	if got := rec.Result().Cookies(); len(got) != 0 {
-		t.Errorf("the answer set %d cookies, want none for a request that carries one", len(got))
+	if got := rec.Result().Cookies(); len(got) != 1 || got[0].Value != cookie.Value {
+		t.Errorf("the answer set %v, want the cookie of the request refreshed", got)
+	}
+}
+
+func TestCSRFRoundsASubSecondMaxAgeUp(t *testing.T) {
+	r := csrfRouter(middleware.CSRFConfig[*appContext]{CookieMaxAge: 500 * time.Millisecond})
+	rec := get(r, "/")
+	if got := rec.Result().Cookies(); len(got) != 1 || got[0].MaxAge != 1 {
+		t.Errorf("the answer set %v, want Max-Age=1, not a browser-session cookie", got)
 	}
 }
 

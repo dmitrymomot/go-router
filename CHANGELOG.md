@@ -20,8 +20,13 @@ All notable changes to this module are recorded here. The format follows [Keep a
 - **A panic in a `serve.Config.Background` job no longer kills the process.** `Run` recovers it into a `*serve.JobPanicError` (with the job name, the value and the stack, logged at error as `serve: job panicked`), and the job fails as if it returned that error: the server stops and drains the requests in flight.
 - **`middleware.Timeout` bounds a slow client.** It only canceled the context, so a handler blocked in a read of the body or a write of the answer stayed there for as long as the client wished, holding a goroutine and a `Throttle` slot, and `serve` sets no `ReadTimeout` or `WriteTimeout`. It now also sets its deadline on the connection through `http.ResponseController`, so the blocked `Read` or `Write` fails with `os.ErrDeadlineExceeded` and the request is answered with the timeout status. The write deadline is cleared when the handler returns.
 
+- **An outer `BodyLimit` can be raised by an inner one.** `r.Use(BodyLimit(1<<20))` plus a bigger `BodyLimit` on an upload route always answered 413, because the outer one refused a long `Content-Length` before the inner one ran and its cap stayed on the body. The innermost `BodyLimit` now decides: its cap replaces the outer ones, and the `Content-Length` check runs once every middleware of the route ran, still before the handler. A cap the handler sets itself with `SetBodyLimit` stacks as before.
+- **A `CSRFConfig.CookieMaxAge` under a second** rounds up to one second; it truncated to 0, which made a cookie of the browser session.
+
 ### Changed
 
+- **Behavior: `CSRFTokenFrom` refreshes the CSRF cookie** the request carried, with the same token, so the cookie of a user who keeps loading forms no longer lapses `CookieMaxAge` after it was issued. A page that renders the token now carries a `Set-Cookie`.
+- **Behavior: of nested `BodyLimit`s the inner one wins** (see Fixed). A route that relied on an outer `BodyLimit` to cap a bigger inner one gets the inner cap.
 - **Behavior: `middleware.Timeout` cuts a response still being written at the deadline**, such as a large download through `c.File` under the timeout, which used to run on past it. Put such a route outside `Timeout`, or set the new `TimeoutConfig.ContextOnly` to keep the old behavior.
 - **`router.ClientGone(r, err)` reads only the context of `r`**; `err` is kept for compatibility and ignored. `middleware.Logger` therefore logs a canceled error of a live client at `ServerErrorLevel` with its real status, not at `CanceledLevel` as 499. `StatusOf` still reports 499 for a bare `context.Canceled`.
 

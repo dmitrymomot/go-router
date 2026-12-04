@@ -542,12 +542,32 @@ func (b *Base) SetBodyLimit(n int64) {
 	if b.req.Body == nil || b.req.Body == http.NoBody {
 		return
 	}
+	d := b.deferrals()
 	if n <= 0 {
-		b.deferrals().bodyLimit = -1
+		d.bodyLimit = -1
 		return
 	}
-	b.deferrals().bodyLimit = n
+	d.bodyLimit = n
+	if d.rawBody == nil || b.req.Body != d.limitedBody {
+		// The first cap, or the body was swapped since, as Decompress does.
+		d.rawBody = b.req.Body
+	}
 	b.req.Body = http.MaxBytesReader(innermostWriter(b.res), b.req.Body, n)
+	d.limitedBody = b.req.Body
+}
+
+// replaceBodyLimit is SetBodyLimit with the earlier caps of SetBodyLimit taken
+// off, so n wins above or below them. A body swapped since, as Decompress
+// does, keeps the caps it carries, and the smaller wins there.
+func (b *Base) replaceBodyLimit(n int64) {
+	if b.req.Body == nil || b.req.Body == http.NoBody {
+		return
+	}
+	if d := b.deferred; d != nil && d.rawBody != nil && b.req.Body == d.limitedBody {
+		b.req.Body = d.rawBody
+		d.limitedBody = nil
+	}
+	b.SetBodyLimit(n)
 }
 
 func (b *Base) bodyLimit() int64 {

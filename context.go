@@ -3,6 +3,7 @@ package router
 import (
 	"context"
 	"encoding/json/v2"
+	"io"
 	"log/slog"
 	"mime/multipart"
 	"net"
@@ -169,6 +170,12 @@ type deferredState struct {
 	forms []*multipart.Form
 	// onDone runs once the handler returns; see routerhook.OnHandlerDone.
 	onDone []func()
+	// rawBody is the body before the first SetBodyLimit wrapped it, and
+	// limitedBody the last wrapper, so replaceBodyLimit can take them off.
+	rawBody, limitedBody io.ReadCloser
+	// bodyCheck runs once, just before the route handler; see
+	// routerhook.DeferBodyCheck.
+	bodyCheck func() error
 	// bodyLimit is the cap of SetBodyLimit: 0 leaves the router's, and -1
 	// lifts it.
 	bodyLimit int64
