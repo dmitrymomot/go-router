@@ -27,10 +27,10 @@ func form(t *testing.T, files map[string][][]byte) *http.Request {
 			if err != nil {
 				t.Fatal(err)
 			}
-			fw.Write(content)
+			_, _ = fw.Write(content)
 		}
 	}
-	mw.Close()
+	_ = mw.Close()
 	req := httptest.NewRequest(http.MethodPost, "/", &buf)
 	req.Header.Set(router.HeaderContentType, mw.FormDataContentType())
 	return req
@@ -52,7 +52,7 @@ func TestOpen(t *testing.T) {
 		if err != nil {
 			return err
 		}
-		defer f.Close()
+		defer func() { _ = f.Close() }()
 		all, _ := io.ReadAll(f)
 		return c.String(http.StatusOK, f.ContentType+" "+string(rune('0'+len(all)/100)))
 	}
@@ -82,7 +82,7 @@ func TestOpenAll(t *testing.T) {
 			return err
 		}
 		for _, f := range files {
-			f.Close()
+			_ = f.Close()
 		}
 		return c.String(http.StatusOK, string(rune('0'+len(files))))
 	}
@@ -107,7 +107,7 @@ func TestAnyTypeAndEmptyFile(t *testing.T) {
 		if err != nil {
 			return err
 		}
-		defer f.Close()
+		defer func() { _ = f.Close() }()
 		return c.String(http.StatusOK, f.ContentType)
 	})
 	if rec.Code != http.StatusOK || rec.Body.String() != "text/plain" {
