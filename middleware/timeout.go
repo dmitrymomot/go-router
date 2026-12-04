@@ -21,16 +21,19 @@ const DefaultTimeout = 30 * time.Second
 // OnTimeout answers the request itself, in place of that error; it runs only
 // for a handler that returned an error after the deadline.
 //
-// ContextOnly keeps the deadline off the connection, so only the context ends,
-// as before v0.12. Set it for a route that streams past the deadline on
-// purpose, such as a large download, or put such a route outside Timeout.
+// CutIO also puts the deadline on the reads and writes of an HTTP/1
+// connection, so a client that sends or reads slowly cannot hold the handler
+// past it. It is off by default: with it, an answer still being written at
+// the deadline is cut, such as a large download, so keep such routes outside
+// a Timeout with CutIO. HTTP/2 and later requests only get the context
+// deadline, since a deadline there resets the stream.
 type TimeoutConfig[C router.Context] struct {
-	Skip        func(c C) bool
-	OnTimeout   func(c C, err error) error
-	Message     string
-	Duration    time.Duration
-	Status      int
-	ContextOnly bool
+	Skip      func(c C) bool
+	OnTimeout func(c C, err error) error
+	Message   string
+	Duration  time.Duration
+	Status    int
+	CutIO     bool
 }
 
 // Timeout gives the handler a context that ends after [DefaultTimeout] and
@@ -41,16 +44,16 @@ type TimeoutConfig[C router.Context] struct {
 // returned after the deadline is replaced, since it is most likely the
 // cancellation itself.
 //
-// It cancels the context, and it sets the same deadline on the reads of the
-// request body and the writes of the answer through
-// [http.ResponseController], so a client that sends or reads slowly cannot
-// hold the handler past it: the blocked Read or Write fails with
-// [os.ErrDeadlineExceeded]. The write deadline is cleared when the handler
-// returns, so the error answer and the answers after it on the connection are
-// not cut short; the read deadline also bounds what net/http reads of an
-// unread body after the handler. A writer that cannot take a deadline is left as it is. [serve]
-// sets no ReadTimeout or WriteTimeout of its own, so this is the bound of a
-// slow client there. ContextOnly turns the connection deadlines off.
+// It cancels the context. With CutIO it also sets the same deadline on the
+// reads of the request body and the writes of the answer of an HTTP/1
+// request through [http.ResponseController], so a client that sends or reads
+// slowly cannot hold the handler past it: the blocked Read or Write fails
+// with [os.ErrDeadlineExceeded]. The write deadline is cleared when the
+// handler returns, so the error answer and the answers after it on the
+// connection are not cut short; the read deadline also bounds what net/http
+// reads of an unread body after the handler. A writer that cannot take a
+// deadline is left as it is. [serve] sets no ReadTimeout or WriteTimeout of
+// its own, so CutIO is the bound of a slow client there.
 //
 // It does not stop the goroutine. A handler that ignores its context and does
 // no I/O runs to the end, and the answer is already out.
@@ -93,7 +96,8 @@ func TimeoutWithConfig[C router.Context](cfg TimeoutConfig[C]) router.Middleware
 			deadline := time.Now().Add(cfg.Duration)
 			ctx, cancel := context.WithDeadline(req.Context(), deadline)
 			defer cancel()
-			if !cfg.ContextOnly {
+			cutIO := cfg.CutIO && req.ProtoMajor == 1
+			if cutIO {
 				defer setIODeadline(c.Response(), deadline)()
 			}
 
@@ -117,14 +121,17 @@ func TimeoutWithConfig[C router.Context](cfg TimeoutConfig[C]) router.Middleware
 			err := next(c)
 
 			// net/http cancels the context of the request when a read of the
-			// body fails, the failure of our own read deadline included. The
-			// client is still there, so the router must not take it for gone
-			// and skip the answer.
-			ioTimeout := err != nil && !cfg.ContextOnly && errors.Is(err, os.ErrDeadlineExceeded) &&
-				!time.Now().Before(deadline)
-			if ioTimeout && req.Context().Err() != nil {
+			// connection fails, and the failure of our own read deadline
+			// counts: the read of the body by the handler, or the background
+			// read net/http starts once the body is done. The client may well
+			// be there, so after our deadline the router must not take it for
+			// gone and skip the answer; if it did leave, the write fails.
+			pastDeadline := cutIO && !time.Now().Before(deadline)
+			if pastDeadline && req.Context().Err() != nil {
 				restore = context.WithoutCancel(req.Context())
 			}
+			ioTimeout := err != nil && pastDeadline &&
+				(errors.Is(err, os.ErrDeadlineExceeded) || errors.Is(err, context.Canceled))
 
 			if err != nil && (ioTimeout || errors.Is(ctx.Err(), context.DeadlineExceeded)) && !c.Response().Committed {
 				cause := errors.Join(err, context.DeadlineExceeded)
