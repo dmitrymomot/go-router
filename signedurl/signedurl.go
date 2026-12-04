@@ -2,6 +2,11 @@
 // that works for an hour, the confirmation link of an email, an unsubscribe
 // link that needs no sign-in.
 //
+// A link does not cover its host unless [Signer.BindHost] is set, so it works
+// on every host that shares the key. A multi-tenant application that serves
+// tenants on subdomains must set BindHost, or a link signed for one tenant
+// works on all of them.
+//
 // A [Signer] adds a signature to a URL, over its path and its query, and
 // [Signer.Verify] checks it on the way back. The signature is HMAC-SHA256
 // through [cookie.Codec], so a key rotates the same way: sign with the new key
@@ -13,10 +18,12 @@
 //
 //	r.With(signedurl.Require[*Context](links)).GET("/downloads/{name}", download)
 //
-// A signature covers the escaped path and every query parameter but its own,
-// so neither can change, and no parameter can be added or dropped. It does
-// not cover the host or the scheme: the same link works on every host of the
-// application, unless [Signer.BindHost] is set.
+// A signature covers the HTTP method, the escaped path and every query
+// parameter but its own, so none can change, and no parameter can be added
+// or dropped. [Signer.Sign] signs a GET link, which HEAD also opens;
+// [Signer.SignMethod] signs for another method, and [Signer.AnyMethod] leaves
+// the method out. It does not cover the host or the scheme: the same link
+// works on every host of the application, unless [Signer.BindHost] is set.
 package signedurl
 
 import (
@@ -53,6 +60,10 @@ type Signer struct {
 	// host fails on another. Sign then needs an absolute URL, and Verify
 	// reads the host of the request.
 	BindHost bool
+	// AnyMethod leaves the HTTP method out of the signature, so a link opens
+	// with any method. Links signed before and after a change of it do not
+	// verify with each other.
+	AnyMethod bool
 }
 
 // New builds a [Signer] that signs with key and also accepts a link signed
@@ -71,11 +82,18 @@ func (s *Signer) param() string {
 	return s.Param
 }
 
-// Sign reports rawURL with a signature that runs out at expires. rawURL is a
-// path with its query, such as "/files/a.pdf?v=2", or an absolute URL; the
-// signature covers the escaped path and the query. A query parameter of the
-// name of the signature is dropped first.
+// Sign reports rawURL with a signature that runs out at expires, for a GET
+// or HEAD request. rawURL is a path with its query, such as
+// "/files/a.pdf?v=2", or an absolute URL; the signature covers the escaped
+// path and the query. A query parameter of the name of the signature is
+// dropped first.
 func (s *Signer) Sign(rawURL string, expires time.Time) (string, error) {
+	return s.SignMethod(http.MethodGet, rawURL, expires)
+}
+
+// SignMethod is [Signer.Sign] for a request of method, such as the POST of a
+// one-click unsubscribe.
+func (s *Signer) SignMethod(method, rawURL string, expires time.Time) (string, error) {
 	u, err := url.Parse(rawURL)
 	if err != nil {
 		return "", err
@@ -85,7 +103,7 @@ func (s *Signer) Sign(rawURL string, expires time.Time) (string, error) {
 	}
 	q := u.Query()
 	q.Del(s.param())
-	sig := s.codec.Encode(s.canonical(u.Host, u.EscapedPath(), q), nil, expires)
+	sig := s.codec.Encode(s.canonical(method, u.Host, u.EscapedPath(), q), nil, expires)
 	// The signature goes last, so the rest of the query keeps its order.
 	u.RawQuery = q.Encode()
 	if u.RawQuery != "" {
@@ -108,7 +126,7 @@ func (s *Signer) Verify(r *http.Request) error {
 	if s.BindHost {
 		host = r.Host
 	}
-	_, err := s.codec.Decode(s.canonical(host, r.URL.EscapedPath(), q), sigs[0])
+	_, err := s.codec.Decode(s.canonical(r.Method, host, r.URL.EscapedPath(), q), sigs[0])
 	switch {
 	case errors.Is(err, cookie.ErrExpired):
 		return ErrExpired
@@ -121,9 +139,16 @@ func (s *Signer) Verify(r *http.Request) error {
 // canonical is what a signature covers. url.Values.Encode sorts the keys, so
 // the order of the parameters in the link does not matter; it keeps the
 // order of the values of one key, which may.
-func (s *Signer) canonical(host, path string, q url.Values) string {
+func (s *Signer) canonical(method, host, path string, q url.Values) string {
 	var b strings.Builder
 	b.WriteString("signedurl\x00")
+	if !s.AnyMethod {
+		if method == http.MethodHead {
+			method = http.MethodGet
+		}
+		b.WriteString(strings.ToUpper(method))
+	}
+	b.WriteByte(0)
 	if s.BindHost {
 		b.WriteString(strings.ToLower(host))
 	}
