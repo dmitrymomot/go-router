@@ -224,7 +224,16 @@ func (s *Sessions[C, S]) Middleware() router.Middleware[C] {
 			if err != nil || ck.Value == "" {
 				return next(c)
 			}
+			before := c.Value(ctxKey[S]{})
 			row, err := s.cfg.Find(c, HashToken(ck.Value))
+			if err == nil && c.Value(ctxKey[S]{}) != before {
+				// Find called Start, which set the cookie and the row of the
+				// new session; writing the old ones now would undo it.
+				if legacy {
+					setNamedCookie(c, s.cfg.LegacyCookie, "", -1)
+				}
+				return next(c)
+			}
 			if err == nil && s.cfg.Expires != nil && !time.Now().Before(s.cfg.Expires(row)) {
 				err = ErrNotFound
 			}
