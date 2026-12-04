@@ -12,6 +12,29 @@
 // HMAC-SHA256. Each takes several secrets, so a secret rotates without a
 // failed delivery: list the new one and the old one until the sender stops
 // using the old.
+//
+// # Replays and retries
+//
+// A valid signature does not make a delivery new: a sender retries one it
+// thinks failed, and someone who captured a delivery can send it again within
+// the tolerance (or at any time, for a scheme that signs no timestamp, such
+// as GitHub's). Verify does not deduplicate, but it records the id of the
+// event, which [EventID] reports and [EventIDSource] hands to
+// middleware.Idempotency, so each event runs once:
+//
+//	r.With(
+//		webhook.Verify[*Context](webhook.Stripe(secret)),
+//		middleware.IdempotencyWithConfig(middleware.IdempotencyConfig[*Context]{
+//			Store:   store, // redisstore.NewIdempotency in production
+//			Sources: []middleware.TokenSource{webhook.EventIDSource},
+//			Client:  func(*Context) string { return "stripe" },
+//		}),
+//	).POST("/webhooks/stripe", stripeEvent)
+//
+// A Client of its own keeps the keys apart from those of other senders and
+// of browsers; the address of a sender changes between retries. A repeat of
+// an event that succeeded gets the stored answer again, and one of an event
+// that failed runs again, as the sender expects.
 package webhook
 
 import (
@@ -20,6 +43,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -115,10 +139,49 @@ func VerifyWithConfig[C router.Context](cfg Config) router.Middleware[C] {
 			}
 			req.Body = io.NopCloser(bytes.NewReader(body))
 			req.ContentLength = int64(len(body))
+			if ider, ok := cfg.Verifier.(EventIDer); ok {
+				if id := ider.EventID(req.Header, body); id != "" {
+					c.Set(EventIDKey, id)
+				}
+			}
 			return next(c)
 		}
 	}
 }
+
+// EventIDKey is the key under which [Verify] stores the id of the event.
+const EventIDKey = "webhook.event_id"
+
+// EventIDer is a [Verifier] that also knows the id of the event of a
+// delivery, which stays the same across the retries of the sender. The
+// presets are; [HMAC] is when IDHeader is set.
+type EventIDer interface {
+	EventID(h http.Header, body []byte) string
+}
+
+// EventID reports the id of the event that [Verify] verified, or "" when the
+// scheme carries none or Verify did not run.
+func EventID(c router.Context) string {
+	id, _ := c.Value(EventIDKey).(string)
+	return id
+}
+
+// EventIDSource reports the id of the event as an idempotency key, for the
+// Sources of middleware.IdempotencyConfig. It is a middleware.TokenSource.
+func EventIDSource(c router.Context) []string {
+	if id := EventID(c); id != "" {
+		return []string{id}
+	}
+	return nil
+}
+
+// withID adds an event id to a Verifier.
+type withID struct {
+	Verifier
+	id func(h http.Header, body []byte) string
+}
+
+func (w withID) EventID(h http.Header, body []byte) string { return w.id(h, body) }
 
 // Encoding is how a signature is written in its header.
 type Encoding int
@@ -136,14 +199,24 @@ const (
 // that header, such as "sha256=". Encoding says how the signature is written.
 // TimestampHeader names the header of the signing time in Unix seconds;
 // Tolerance bounds how far it may be from now, [DefaultTolerance] when zero.
-// Secrets are tried in order.
+// Secrets are tried in order. IDHeader, when set, names the header of the
+// event id, which [EventID] then reports.
 type HMAC struct {
+	IDHeader        string
 	Header          string
 	Prefix          string
 	TimestampHeader string
 	Secrets         [][]byte
 	Tolerance       time.Duration
 	Encoding        Encoding
+}
+
+// EventID reports the IDHeader of the delivery.
+func (s HMAC) EventID(h http.Header, _ []byte) string {
+	if s.IDHeader == "" {
+		return ""
+	}
+	return strings.TrimSpace(h.Get(s.IDHeader))
 }
 
 // Verify checks the delivery.
@@ -183,22 +256,27 @@ func (s HMAC) Verify(h http.Header, body []byte, now time.Time) error {
 
 // GitHub verifies the X-Hub-Signature-256 header of GitHub, an HMAC-SHA256 of
 // the body in hex after "sha256=". GitHub signs no timestamp, so a delivery
-// can be replayed; dedupe on X-GitHub-Delivery where that matters.
+// can be replayed at any time; the event id is X-GitHub-Delivery, so
+// deduplicate on it as the package doc shows.
 //
 // GitHub panics without a secret.
 func GitHub(secrets ...string) Verifier {
-	return HMAC{Header: "X-Hub-Signature-256", Prefix: "sha256=", Secrets: secretBytes("GitHub", secrets)}
+	return HMAC{
+		Header: "X-Hub-Signature-256", Prefix: "sha256=", IDHeader: "X-GitHub-Delivery",
+		Secrets: secretBytes("GitHub", secrets),
+	}
 }
 
 // Stripe verifies the Stripe-Signature header: t=<unix>,v1=<hex>[,v1=...],
 // an HMAC-SHA256 of "<t>.<body>" with the endpoint secret (whsec_...), and a
 // timestamp within [DefaultTolerance]. Any v1 that matches passes, as Stripe
-// sends one per secret while a secret rolls.
+// sends one per secret while a secret rolls. The event id is the "id" of the
+// JSON body, such as evt_123.
 //
 // Stripe panics without a secret.
 func Stripe(secrets ...string) Verifier {
 	keys := secretBytes("Stripe", secrets)
-	return VerifierFunc(func(h http.Header, body []byte, now time.Time) error {
+	return withID{id: jsonID, Verifier: VerifierFunc(func(h http.Header, body []byte, now time.Time) error {
 		header := h.Get("Stripe-Signature")
 		if header == "" {
 			return ErrMissingSignature
@@ -231,7 +309,18 @@ func Stripe(secrets ...string) Verifier {
 			}
 		}
 		return ErrInvalidSignature
-	})
+	})}
+}
+
+// jsonID reports the top-level "id" string of a JSON body.
+func jsonID(_ http.Header, body []byte) string {
+	var event struct {
+		ID string `json:"id"`
+	}
+	if json.Unmarshal(body, &event) != nil {
+		return ""
+	}
+	return event.ID
 }
 
 // Standard verifies a delivery of the Standard Webhooks specification
@@ -239,7 +328,7 @@ func Stripe(secrets ...string) Verifier {
 // webhook-signature, which lists "v1,<base64>" signatures separated by
 // spaces, each an HMAC-SHA256 of "<id>.<timestamp>.<body>". A secret is
 // "whsec_" and the base64 of the key, as the senders hand it out; a secret
-// without that prefix is taken as base64 alone.
+// without that prefix is taken as base64 alone. The event id is webhook-id.
 //
 // Standard panics without a secret, or on one that is not base64.
 func Standard(secrets ...string) Verifier {
@@ -254,7 +343,7 @@ func Standard(secrets ...string) Verifier {
 		}
 		keys[i] = k
 	}
-	return VerifierFunc(func(h http.Header, body []byte, now time.Time) error {
+	return withID{id: headerID("Webhook-Id"), Verifier: VerifierFunc(func(h http.Header, body []byte, now time.Time) error {
 		id, ts, header := h.Get("Webhook-Id"), h.Get("Webhook-Timestamp"), h.Get("Webhook-Signature")
 		if id == "" || ts == "" || header == "" {
 			return ErrMissingSignature
@@ -277,7 +366,11 @@ func Standard(secrets ...string) Verifier {
 			}
 		}
 		return ErrInvalidSignature
-	})
+	})}
+}
+
+func headerID(name string) func(http.Header, []byte) string {
+	return func(h http.Header, _ []byte) string { return strings.TrimSpace(h.Get(name)) }
 }
 
 func sum(secret []byte, prefix string, body []byte) []byte {
