@@ -21,17 +21,21 @@ const MaxRequestIDLength = 128
 // client sent and always generates one, which suits a public endpoint.
 // DisableLogger keeps the id off the logger of the request.
 //
-// TraceParent takes the trace id of a W3C traceparent header (Trace Context)
-// as the id when the request carries no id of its own, so the id of the logs
-// is the id of the trace a tracer or a load balancer started. The trace id
-// also goes on the logger as trace_id. DisableInbound ignores traceparent too.
+// TraceParent reads the trace id of a W3C traceparent header (Trace Context)
+// and puts it on the logger as trace_id, beside the request_id, so the lines
+// of a request join the trace a tracer or a load balancer started. The
+// request id stays one per request. TraceIDAsRequestID also takes the trace
+// id as the request id when the request carries no id of its own, so every
+// request of one trace shares it; it is off by default, and needs
+// TraceParent. DisableInbound ignores traceparent too.
 type RequestIDConfig[C router.Context] struct {
-	Skip           func(c C) bool
-	Header         string
-	Generator      func() string
-	DisableInbound bool
-	DisableLogger  bool
-	TraceParent    bool
+	Skip               func(c C) bool
+	Header             string
+	Generator          func() string
+	DisableInbound     bool
+	DisableLogger      bool
+	TraceParent        bool
+	TraceIDAsRequestID bool
 }
 
 // RequestID gives each request an id: the one the client sent, or a new UUIDv7.
@@ -73,7 +77,10 @@ func RequestIDWithConfig[C router.Context](cfg RequestIDConfig[C]) router.Middle
 				traceID, _, _ = ParseTraceParent(c.Request().Header.Get(HeaderTraceParent))
 			}
 			if !validRequestID(id) {
-				id = traceID
+				id = ""
+				if cfg.TraceIDAsRequestID {
+					id = traceID
+				}
 				if id == "" {
 					id = cfg.Generator()
 				}
