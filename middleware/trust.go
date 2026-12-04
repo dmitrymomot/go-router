@@ -95,7 +95,8 @@ func (s *TrustSet) Trusted(addr netip.Addr) bool {
 // send, as listed at https://www.cloudflare.com/ips/ and
 // https://api.fastly.com/public-ip-list on 2026-10-17. A range they add later
 // is not trusted until this list has it, so its requests keep the address of
-// the edge; check the lists when you upgrade.
+// the edge; check the lists when you upgrade. The weekly workflow
+// trust-ranges compares them with the published lists (trust_live_test.go).
 var (
 	cloudflareRanges = prefixes(
 		"173.245.48.0/20", "103.21.244.0/22", "103.22.200.0/22", "103.31.4.0/22",

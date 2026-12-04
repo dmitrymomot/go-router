@@ -24,7 +24,7 @@
 // first:
 //
 //  1. [Heartbeat]
-//  2. [RealIP]
+//  2. [RealIP], then [AssumeHTTPS] or [RedirectHTTPS]
 //  3. [RequestID]
 //  4. [Logger]
 //  5. [Recover]
@@ -52,7 +52,11 @@
 // the scheme of the client. Secure and CSRF read the scheme through
 // router.SchemeOf, which trusts X-Forwarded-Proto as it stands; RealIP is what
 // keeps only a trusted proxy's value, so mount it whenever either runs.
-// RequestID goes before Logger, so the line carries the id.
+// AssumeHTTPS pins the scheme of an HTTPS-only application, so it does not
+// hinge on the trust of RealIP; RedirectHTTPS sends plain HTTP to https, and
+// the two do not go together. RequestID goes before Logger, so the line
+// carries the id, and before anything that logs through c.Logger(), which
+// carries it too.
 //
 // Logger goes outside Recover, so it logs the 500 of a panic. It answers the
 // error before it logs, so it also goes outside every middleware that replaces

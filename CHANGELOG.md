@@ -17,6 +17,12 @@ All notable changes to this module are recorded here. The format follows [Keep a
 - **`middleware.RedirectHTTPS`** sends a plain-HTTP request to the same URL over https (308 by default), with `Skip` for health checks and an optional `Host`.
 - **RealIP warns once** when a peer on a private, link-local or shared address that it does not trust sends forwarding headers: most often a load balancer missing from `Trust`, which silently makes the scheme http and keys `RateLimit` and `Idempotency` on the balancer.
 
+### Documentation
+
+- **`SECURITY.md`**: how to report a vulnerability privately.
+- **`docs/`**: a production checklist, a guide to running behind a proxy or a CDN, the session + user + CSRF stack, and a stability proposal for v1. The README links them.
+- **CI** compares the compiled-in Cloudflare and Fastly ranges with the published lists every week (`.github/workflows/trust-ranges.yml`).
+
 ### Fixed
 
 - **An error that is `context.Canceled` on a live request is a 500, not an empty 200.** Since v0.10, the router took any error that wraps `context.Canceled` for a client that went away and skipped the error handler, so a handler that failed on a context the server canceled (an errgroup sibling, a `singleflight` caller, a pool that closed at shutdown, a query on a job context) answered `200` with no body and logged at debug as 499. Only the context of the request now says the client left. On a live request such an error reaches the error handler as `ErrInternalServerError` wrapping it, and is logged at error. An `HTTPError` or a `StatusCoder` in the error keeps its status. `Render`, `RenderStream` and `sse.Writer.SendComponent` make a canceled failure of a live request a 500 too.

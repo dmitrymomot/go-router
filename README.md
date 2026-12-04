@@ -122,7 +122,7 @@ Each line links to the example that proves it.
 | `func(w, r)`, or `func(c echo.Context) error` | `func(c *Context) error` |
 | `chi.URLParam(r, "id")`, `c.Param("id")` | `c.Param("id")`, or `c.ParamAs[int]("id")` |
 | `c.QueryParam("q")` | `c.Query("q")`, `c.QueryAs[int]("page")` |
-| `c.Bind(&v)` | `v, err := c.Bind[T]()`, or `BindJSON`, `BindForm`, `BindQuery`, `BindPath`, `BindHeader` |
+| `c.Bind(&v)` | `v, err := c.Bind[T]()`, or `BindJSON`, `BindForm`, `BindQuery`, `BindPath`, `BindHeader`, `BindCookie` |
 | `c.RealIP()` | `c.ClientIP()`, behind `middleware.RealIP` |
 | `r.Group(fn)`, `r.Route("/api", fn)`, `e.Group("/api")` | `r.Group(fn)`, `r.Route("/api", fn)` |
 | `r.With(mw)` | `r.With(mw)` |
@@ -141,6 +141,14 @@ Each line links to the example that proves it.
 | `middleware.Profiler` | `r.MountHandler("/debug", profiler.Handler())`, behind auth |
 | echo `middleware.RateLimiter` | `middleware.RateLimit` |
 | `http.ListenAndServe`, `e.Start` | `serve.Run(ctx, r, serve.Config{Addr: ":8080"})` |
+
+## Running it in production
+
+- [Production checklist](docs/production.md): proxy trust, scheme, cookies, limits, timeouts, shutdown, logs.
+- [Behind a proxy or a CDN](docs/behind-a-proxy.md): RealIP, the scheme, Cloudflare and Fastly.
+- [Auth stack](docs/auth-stack.md): session, user and CSRF together.
+- [Stability](docs/stability.md): what v1 is proposed to freeze.
+- [Security policy](SECURITY.md): how to report a vulnerability.
 
 ## Examples you can run
 
