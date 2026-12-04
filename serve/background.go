@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"sync"
@@ -64,9 +65,41 @@ func startBackground(ctx context.Context, jobs []Job, log *slog.Logger) *backgro
 	rctx, cancel := context.WithCancel(ctx)
 	bg.cancel = cancel
 	for i, j := range jobs {
-		bg.wg.Go(func() { bg.report(i, j.Run(rctx)) })
+		bg.wg.Go(func() { bg.report(i, runJob(rctx, bg.names[i], j.Run)) })
 	}
 	return bg
+}
+
+// JobPanicError is the error of a background job that panicked. Run recovers
+// the panic, so one job cannot take down the requests in flight, and the job
+// fails as if it returned this error: the server stops and drains.
+type JobPanicError struct {
+	// Value is what the job passed to panic.
+	Value any
+	// Job is the name of the job, as in the logs.
+	Job string
+	// Stack is the stack of the goroutine at the panic.
+	Stack []byte
+}
+
+func (e *JobPanicError) Error() string {
+	return fmt.Sprintf("serve: the background job %s panicked: %v", e.Job, e.Value)
+}
+
+// Unwrap reports the value of the panic when it is an error.
+func (e *JobPanicError) Unwrap() error {
+	err, _ := e.Value.(error)
+	return err
+}
+
+// runJob runs a job and turns a panic into a [JobPanicError].
+func runJob(ctx context.Context, name string, run func(context.Context) error) (err error) {
+	defer func() {
+		if rec := recover(); rec != nil {
+			err = &JobPanicError{Job: name, Value: rec, Stack: debug.Stack()}
+		}
+	}()
+	return run(ctx)
 }
 
 func jobName(i int, j Job) string {
@@ -82,6 +115,10 @@ func (bg *background) report(i int, err error) {
 	bg.mu.Lock()
 	defer bg.mu.Unlock()
 	bg.running[i] = false
+	if pe, ok := errors.AsType[*JobPanicError](err); ok {
+		bg.log.Error("serve: job panicked", slog.String("job", pe.Job),
+			slog.Any("panic", pe.Value), slog.String("stack", string(pe.Stack)))
+	}
 	if bg.stopping {
 		bg.log.Info("serve: job stopped", slog.String("job", bg.names[i]), slog.Duration("took", time.Since(bg.stoppedAt)))
 		if err == nil || errors.Is(err, context.Canceled) {

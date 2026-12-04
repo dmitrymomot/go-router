@@ -221,3 +221,51 @@ func TestRunAllStopsEveryServerWhenABackgroundFunctionFails(t *testing.T) {
 		t.Fatalf("err = %v, want boom named for server 1", err)
 	}
 }
+
+// A panicking job fails like a job that returned an error: the server drains
+// and Run reports a JobPanicError, and the process lives on.
+func TestABackgroundPanicStopsTheServerWithADrain(t *testing.T) {
+	boom := errors.New("boom")
+	fail := make(chan struct{})
+	var drained atomic.Bool
+	s := start(t, ok(), serve.Config{
+		OnDrain: func() { drained.Store(true) },
+		Background: []serve.Job{
+			{Name: "relay", Run: func(context.Context) error {
+				<-fail
+				panic(boom)
+			}},
+		},
+	})
+
+	close(fail)
+	select {
+	case err := <-s.errc:
+		s.stopped = true
+		pe, ok := errors.AsType[*serve.JobPanicError](err)
+		if !ok {
+			t.Fatalf("err = %v, want a JobPanicError", err)
+		}
+		if pe.Job != "relay" || len(pe.Stack) == 0 {
+			t.Errorf("JobPanicError = {Job: %q, %d bytes of stack}, want relay with a stack", pe.Job, len(pe.Stack))
+		}
+		if !errors.Is(err, boom) {
+			t.Errorf("err = %v, want it to wrap the error passed to panic", err)
+		}
+		if want := "serve: the background job relay panicked: boom"; err.Error() != want {
+			t.Errorf("Error() = %q, want %q", err.Error(), want)
+		}
+	case <-time.After(wait):
+		t.Fatal("Run did not return after a background job panicked")
+	}
+	if !drained.Load() {
+		t.Fatal("the server stopped without OnDrain")
+	}
+}
+
+func TestJobPanicErrorOfANonErrorUnwrapsToNil(t *testing.T) {
+	pe := &serve.JobPanicError{Job: "job 0", Value: "oops"}
+	if pe.Unwrap() != nil {
+		t.Errorf("Unwrap() = %v, want nil", pe.Unwrap())
+	}
+}
