@@ -6,6 +6,8 @@ All notable changes to this module are recorded here. The format follows [Keep a
 
 ### Added
 
+- **Package `hub`**: a pub/sub hub in the process for `sse` and `ws` (rooms, broadcast), with a buffer per subscriber and a slow-consumer `Policy`: `DropNewest` (default), `DropOldest` or `Disconnect`. `Subscription.C` feeds `sse.Serve` directly.
+- **`RequestIDConfig.TraceParent`** takes the trace id of a W3C `traceparent` header as the request id when the client sent none, and puts `trace_id` on the logger; `middleware.ParseTraceParent` reads the header.
 - **Package `signedurl`**: links that expire and cannot be changed, for downloads, email confirmation and unsubscribe. `Signer.Sign` covers the escaped path and the query (and the host with `BindHost`), `Signer.Verify` reports `ErrInvalid` or `ErrExpired`, and `signedurl.Require` answers 403. HMAC-SHA256 through `cookie.Codec`, with the same key rotation.
 - **Package `webhook`**: `webhook.Verify` checks the signature of an incoming webhook over the raw body before the handler, and puts the body back for `Bind`. Presets `Stripe`, `GitHub` and `Standard` (Standard Webhooks: Svix, Clerk, Resend, ...), and `HMAC` for any other scheme; timestamps are checked against a 5-minute tolerance; several secrets allow a rotation.
 - **`middleware.CacheControl`**: public or private, `max-age`, `s-maxage`, `stale-while-revalidate`, `stale-if-error`, `immutable` and the rest, set before the handler, which can override it. Error answers go out without it.

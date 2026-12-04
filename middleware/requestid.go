@@ -1,7 +1,9 @@
 package middleware
 
 import (
+	"cmp"
 	"log/slog"
+	"strings"
 	"uuid"
 
 	"github.com/dmitrymomot/go-router"
@@ -19,12 +21,18 @@ const MaxRequestIDLength = 128
 // builds an id, and a nil one takes a UUIDv7. DisableInbound drops the id the
 // client sent and always generates one, which suits a public endpoint.
 // DisableLogger keeps the id off the logger of the request.
+//
+// TraceParent takes the trace id of a W3C traceparent header (Trace Context)
+// as the id when the request carries no id of its own, so the id of the logs
+// is the id of the trace a tracer or a load balancer started. The trace id
+// also goes on the logger as trace_id. DisableInbound ignores traceparent too.
 type RequestIDConfig[C router.Context] struct {
 	Skip           func(c C) bool
 	Header         string
 	Generator      func() string
 	DisableInbound bool
 	DisableLogger  bool
+	TraceParent    bool
 }
 
 // RequestID gives each request an id: the one the client sent, or a new UUIDv7.
@@ -61,14 +69,22 @@ func RequestIDWithConfig[C router.Context](cfg RequestIDConfig[C]) router.Middle
 			if !cfg.DisableInbound {
 				id = c.Request().Header.Get(cfg.Header)
 			}
+			traceID := ""
+			if cfg.TraceParent && !cfg.DisableInbound {
+				traceID, _, _ = ParseTraceParent(c.Request().Header.Get(HeaderTraceParent))
+			}
 			if !validRequestID(id) {
-				id = cfg.Generator()
+				id = cmp.Or(traceID, cfg.Generator())
 			}
 			c.Response().Header().Set(cfg.Header, id)
 			c.Set(RequestIDKey, id)
 			if !cfg.DisableLogger {
 				if b, ok := router.FromContext(c); ok {
-					b.SetLogger(b.Logger().With(slog.String("request_id", id)))
+					l := b.Logger().With(slog.String("request_id", id))
+					if traceID != "" && traceID != id {
+						l = l.With(slog.String("trace_id", traceID))
+					}
+					b.SetLogger(l)
 				}
 			}
 			return next(c)
@@ -81,6 +97,37 @@ func RequestIDWithConfig[C router.Context](cfg RequestIDConfig[C]) router.Middle
 func RequestIDFrom(c router.Context) string {
 	s, _ := c.Value(RequestIDKey).(string)
 	return s
+}
+
+// HeaderTraceParent is the header of W3C Trace Context.
+const HeaderTraceParent = "Traceparent"
+
+// ParseTraceParent reads a W3C traceparent value,
+// "00-<32 hex trace id>-<16 hex parent id>-<2 hex flags>", and reports the
+// trace id and the parent id. ok is false for a value of another shape, a
+// version of ff, and an id of all zeros, which the specification forbids. A
+// version above 00 is read as 00 is, as the specification asks.
+func ParseTraceParent(v string) (traceID, parentID string, ok bool) {
+	if len(v) < 55 || (len(v) > 55 && v[55] != '-') {
+		return "", "", false
+	}
+	version, trace, parent, flags := v[0:2], v[3:35], v[36:52], v[53:55]
+	if v[2] != '-' || v[35] != '-' || v[52] != '-' || version == "ff" ||
+		!lowerHex(version) || !lowerHex(trace) || !lowerHex(parent) || !lowerHex(flags) ||
+		(version == "00" && len(v) != 55) ||
+		strings.Count(trace, "0") == len(trace) || strings.Count(parent, "0") == len(parent) {
+		return "", "", false
+	}
+	return trace, parent, true
+}
+
+func lowerHex(s string) bool {
+	for i := range len(s) {
+		if c := s[i]; (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
 }
 
 func validRequestID(id string) bool {
